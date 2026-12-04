@@ -1,4 +1,8 @@
+import 'dart:io' show Platform;
+
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
+import 'package:permission_handler/permission_handler.dart';
 
 import '../../core/constants/colors.dart';
 
@@ -20,7 +24,9 @@ class OnboardingTab {
 ///
 /// Every step advances through its own button, and the button for a tab step
 /// really switches the dashboard to that tab behind the card, so the user
-/// learns by doing rather than by reading a static list.
+/// learns by doing rather than by reading a static list. The camera and
+/// notification steps ask for the real operating-system permission, and the
+/// scanner step hands the user over to the actual barcode scanner.
 class OnboardingTour extends StatefulWidget {
   final String userName;
   final String shopName;
@@ -28,6 +34,7 @@ class OnboardingTour extends StatefulWidget {
   final List<OnboardingTab> tabs;
   final ValueChanged<String> onOpenTab;
   final VoidCallback? onAddFirstProduct;
+  final VoidCallback? onTryScanner;
   final VoidCallback onFinished;
 
   const OnboardingTour({
@@ -39,10 +46,23 @@ class OnboardingTour extends StatefulWidget {
     required this.onOpenTab,
     required this.onFinished,
     this.onAddFirstProduct,
+    this.onTryScanner,
   });
 
   @override
   State<OnboardingTour> createState() => _OnboardingTourState();
+}
+
+/// The permissions the tour asks for on the user's behalf.
+enum _TourPermission { camera, notifications }
+
+extension on _TourPermission {
+  Permission get platformPermission => this == _TourPermission.camera
+      ? Permission.camera
+      : Permission.notification;
+
+  String get label =>
+      this == _TourPermission.camera ? 'camera' : 'notifications';
 }
 
 class _TourStep {
@@ -52,6 +72,13 @@ class _TourStep {
   final IconData icon;
   final String? tabUid;
   final String? hint;
+  final _TourPermission? permission;
+
+  /// The last step before the tour hands over to the real barcode scanner.
+  final bool opensScanner;
+
+  /// Offers a "not now" button that moves on without ending the tour.
+  final bool canSkipStep;
 
   const _TourStep({
     required this.title,
@@ -60,12 +87,21 @@ class _TourStep {
     required this.icon,
     this.tabUid,
     this.hint,
+    this.permission,
+    this.opensScanner = false,
+    this.canSkipStep = false,
   });
 }
 
 class _OnboardingTourState extends State<OnboardingTour> {
   late final List<_TourStep> _steps;
   int _index = 0;
+
+  /// Live permission state, so the card can tell the user what the operating
+  /// system answered instead of assuming they accepted.
+  final Map<_TourPermission, PermissionStatus> _permissions = {};
+  final Set<_TourPermission> _asking = {};
+  final Set<_TourPermission> _unsupported = {};
 
   /// Tour order and copy for the tabs this app can show. A tab without copy
   /// (a role-specific extra) is skipped instead of being described vaguely.
@@ -153,6 +189,7 @@ class _OnboardingTourState extends State<OnboardingTour> {
   void initState() {
     super.initState();
     _steps = _buildSteps();
+    if (_steps.isNotEmpty) _syncPermission(_steps.first);
   }
 
   String get _firstName {
@@ -165,6 +202,7 @@ class _OnboardingTourState extends State<OnboardingTour> {
     final byUid = <String, int>{
       for (var i = 0; i < widget.tabs.length; i++) widget.tabs[i].uid: i,
     };
+    final canScan = widget.onTryScanner != null && byUid.containsKey('sales');
     final steps = <_TourStep>[
       _TourStep(
         title: 'Welcome, $_firstName',
@@ -194,6 +232,31 @@ class _OnboardingTourState extends State<OnboardingTour> {
                 ? 'It is in the bottom bar.'
                 : 'It is under More in the bottom bar.'),
       ));
+
+      // Selling is where scanning matters, so ask for the camera straight
+      // after the Point of Sale tab and then open the real scanner.
+      if (uid == 'sales' && canScan) {
+        steps.add(const _TourStep(
+          title: 'Let the app use your camera',
+          body:
+              'Instead of typing a barcode, point the camera at it. The camera only runs while the scanner is open — nothing is recorded or uploaded. '
+              'The system will ask you now.',
+          cta: 'Allow camera',
+          icon: Icons.photo_camera_outlined,
+          permission: _TourPermission.camera,
+        ));
+        steps.add(const _TourStep(
+          title: 'Scan your first product',
+          body:
+              'In Point of Sale each product row has a scan button, and so does New Product. '
+              'Tap the one you want next to this card and the camera opens on that field.',
+          cta: 'Open the scanner',
+          icon: Icons.qr_code_scanner_rounded,
+          hint: 'Hold the barcode about a hand-width from the camera.',
+          opensScanner: true,
+          canSkipStep: true,
+        ));
+      }
     }
 
     steps.add(const _TourStep(
@@ -204,6 +267,15 @@ class _OnboardingTourState extends State<OnboardingTour> {
       cta: 'Got it',
       icon: Icons.notifications_active_outlined,
       hint: 'Tap the bell any time to open the notifications panel.',
+    ));
+
+    steps.add(const _TourStep(
+      title: 'Turn on alerts',
+      body:
+          'Allow notifications and those alerts can reach you even when the app is closed, so a product never runs out while you are away from the till.',
+      cta: 'Allow notifications',
+      icon: Icons.notifications_none_rounded,
+      permission: _TourPermission.notifications,
     ));
 
     steps.add(_TourStep(
@@ -222,25 +294,93 @@ class _OnboardingTourState extends State<OnboardingTour> {
 
   bool get _isLast => _index >= _steps.length - 1;
 
+  bool get _canAskPermission {
+    if (kIsWeb) return false;
+    return Platform.isAndroid || Platform.isIOS;
+  }
+
+  Future<void> _syncPermission(_TourStep step) async {
+    final perm = step.permission;
+    if (perm == null || _permissions.containsKey(perm)) return;
+    if (!_canAskPermission) {
+      if (mounted) setState(() => _unsupported.add(perm));
+      return;
+    }
+    try {
+      final status = await perm.platformPermission.status;
+      if (!mounted) return;
+      setState(() => _permissions[perm] = status);
+    } catch (_) {
+      if (mounted) setState(() => _unsupported.add(perm));
+    }
+  }
+
+  Future<void> _askPermission(_TourPermission perm) async {
+    if (!_canAskPermission) {
+      setState(() => _unsupported.add(perm));
+      return;
+    }
+    setState(() => _asking.add(perm));
+    try {
+      final status = await perm.platformPermission.request();
+      if (!mounted) return;
+      setState(() {
+        _permissions[perm] = status;
+        _asking.remove(perm);
+      });
+      // Granted: move on so the next thing the user sees is the app itself.
+      if (status.isGranted || status.isLimited || status.isProvisional) {
+        _next();
+      }
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _unsupported.add(perm);
+        _asking.remove(perm);
+      });
+    }
+  }
+
   void _next() {
     if (_isLast) {
       _finish();
       return;
     }
     setState(() => _index++);
+    _syncPermission(_steps[_index]);
   }
 
   void _back() {
     if (_index == 0) return;
     setState(() => _index--);
+    _syncPermission(_steps[_index]);
   }
 
   void _finish() {
     widget.onFinished();
   }
 
-  void _handlePrimary() {
+  Future<void> _handlePrimary() async {
     final step = _steps[_index];
+    final perm = step.permission;
+    if (perm != null) {
+      final status = _permissions[perm];
+      if (status != null &&
+          (status.isGranted || status.isLimited || status.isProvisional)) {
+        _next();
+        return;
+      }
+      if (_unsupported.contains(perm)) {
+        _next();
+        return;
+      }
+      await _askPermission(perm);
+      return;
+    }
+    if (step.opensScanner && widget.onTryScanner != null) {
+      widget.onTryScanner!.call();
+      return;
+    }
     if (step.tabUid != null) {
       widget.onOpenTab(step.tabUid!);
       _next();
@@ -254,6 +394,67 @@ class _OnboardingTourState extends State<OnboardingTour> {
     _next();
   }
 
+  bool _permissionGranted(_TourPermission perm) {
+    final status = _permissions[perm];
+    return status != null &&
+        (status.isGranted || status.isLimited || status.isProvisional);
+  }
+
+  bool _permissionBlockedForever(_TourPermission perm) {
+    final status = _permissions[perm];
+    return status != null && status.isPermanentlyDenied;
+  }
+
+  String _primaryLabel(_TourStep step) {
+    final perm = step.permission;
+    if (perm == null) return step.cta;
+    if (_asking.contains(perm)) return 'Waiting for your answer…';
+    if (_permissionGranted(perm)) return 'Continue';
+    if (_unsupported.contains(perm)) return 'Continue';
+    final status = _permissions[perm];
+    if (status != null && status.isDenied) return 'Allow ${perm.label}';
+    if (_permissionBlockedForever(perm)) return 'Open settings';
+    return step.cta;
+  }
+
+  String? _hintFor(_TourStep step) {
+    final perm = step.permission;
+    if (perm == null) return step.hint;
+    if (_unsupported.contains(perm)) {
+      return perm == _TourPermission.camera
+          ? 'This device cannot scan with a camera. Use a USB barcode scanner or type the barcode instead — everything else works the same.'
+          : 'This device handles notifications itself, so there is nothing to allow here.';
+    }
+    if (_permissionGranted(perm)) {
+      return perm == _TourPermission.camera
+          ? 'Camera access is on for this device.'
+          : 'Notifications are on for this device.';
+    }
+    if (_permissionBlockedForever(perm)) {
+      return '${perm == _TourPermission.camera ? 'Camera' : 'Notifications'} were turned off for this app. Open Settings and switch them on whenever you like.';
+    }
+    final status = _permissions[perm];
+    if (status != null && status.isDenied) {
+      return 'Not allowed yet — you can say yes now or later. Nothing else in the app depends on it.';
+    }
+    return step.hint;
+  }
+
+  IconData _primaryIcon(_TourStep step) {
+    final perm = step.permission;
+    if (perm != null) {
+      if (_permissionGranted(perm) || _unsupported.contains(perm)) {
+        return Icons.check_rounded;
+      }
+      if (_permissionBlockedForever(perm)) return Icons.settings_outlined;
+      return Icons.lock_open_rounded;
+    }
+    if (step.opensScanner) return Icons.qr_code_scanner_rounded;
+    if (step.tabUid != null) return Icons.arrow_forward_rounded;
+    if (_isLast && widget.onAddFirstProduct != null) return Icons.add_rounded;
+    return Icons.check_rounded;
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
@@ -263,6 +464,7 @@ class _OnboardingTourState extends State<OnboardingTour> {
     final titleColor = isDark ? AppColors.textPrimary : const Color(0xFF0F172A);
     final bodyColor = isDark ? const Color(0xFFB6C2D2) : const Color(0xFF475569);
     final borderColor = isDark ? const Color(0xFF2C3A4F) : const Color(0xFFE2E8F0);
+    final hint = _hintFor(step);
 
     return Material(
       type: MaterialType.transparency,
@@ -389,7 +591,7 @@ class _OnboardingTourState extends State<OnboardingTour> {
                                   color: bodyColor,
                                 ),
                               ),
-                              if (step.hint != null) ...[
+                              if (hint != null) ...[
                                 const SizedBox(height: 12),
                                 Row(
                                   crossAxisAlignment: CrossAxisAlignment.start,
@@ -401,7 +603,7 @@ class _OnboardingTourState extends State<OnboardingTour> {
                                     const SizedBox(width: 6),
                                     Expanded(
                                       child: Text(
-                                        step.hint!,
+                                        hint,
                                         style: TextStyle(
                                           fontSize: 12.5,
                                           height: 1.35,
@@ -421,7 +623,9 @@ class _OnboardingTourState extends State<OnboardingTour> {
                           width: double.infinity,
                           height: 50,
                           child: FilledButton.icon(
-                            onPressed: _handlePrimary,
+                            onPressed: _asking.isNotEmpty
+                                ? null
+                                : () => _handlePrimary(),
                             style: FilledButton.styleFrom(
                               backgroundColor: AppColors.secondary,
                               foregroundColor: Colors.white,
@@ -430,17 +634,43 @@ class _OnboardingTourState extends State<OnboardingTour> {
                               textStyle: const TextStyle(
                                   fontSize: 15, fontWeight: FontWeight.w700),
                             ),
-                            icon: Icon(
-                              step.tabUid != null
-                                  ? Icons.arrow_forward_rounded
-                                  : (_isLast && widget.onAddFirstProduct != null
-                                      ? Icons.add_rounded
-                                      : Icons.check_rounded),
-                              size: 20,
-                            ),
-                            label: Text(step.cta),
+                            icon: Icon(_primaryIcon(step), size: 20),
+                            label: Text(_primaryLabel(step)),
                           ),
                         ),
+                        if (step.permission != null &&
+                            _permissionBlockedForever(step.permission!)) ...[
+                          const SizedBox(height: 6),
+                          SizedBox(
+                            width: double.infinity,
+                            height: 44,
+                            child: TextButton(
+                              onPressed: () => openAppSettings(),
+                              style: TextButton.styleFrom(
+                                foregroundColor: AppColors.secondary,
+                                textStyle: const TextStyle(
+                                    fontSize: 13.5, fontWeight: FontWeight.w600),
+                              ),
+                              child: const Text('Open app settings'),
+                            ),
+                          ),
+                        ],
+                        if (step.canSkipStep) ...[
+                          const SizedBox(height: 6),
+                          SizedBox(
+                            width: double.infinity,
+                            height: 44,
+                            child: TextButton(
+                              onPressed: _next,
+                              style: TextButton.styleFrom(
+                                foregroundColor: bodyColor,
+                                textStyle: const TextStyle(
+                                    fontSize: 13.5, fontWeight: FontWeight.w600),
+                              ),
+                              child: const Text('Not now'),
+                            ),
+                          ),
+                        ],
                         if (_isLast && widget.onAddFirstProduct != null) ...[
                           const SizedBox(height: 6),
                           SizedBox(

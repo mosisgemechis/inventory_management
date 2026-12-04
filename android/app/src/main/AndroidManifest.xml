@@ -5,6 +5,9 @@
         android:maxSdkVersion="29" />
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE"
         android:maxSdkVersion="32" />
+    <!-- Asked for from the first-run tour so barcode scanning and alerts work. -->
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- "All files access" was declared but never requested by any code path:
          exports and reports write to the app-specific external directory
          (path_provider) and share through SAF/FileProvider. Google Play

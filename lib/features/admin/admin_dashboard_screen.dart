@@ -233,6 +233,18 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
     }
   }
 
+  /// The tour's scanner step: close the tour, show Point of Sale and open the
+  /// real camera scanner, so the permission and the scan button are learned by
+  /// doing instead of by reading.
+  Future<void> _onOnboardingTryScanner() async {
+    _openOnboardingTab('sales');
+    _finishOnboarding();
+    // Let the POS tab build before the scanner sheet covers it.
+    await Future<void>.delayed(const Duration(milliseconds: 350));
+    if (!mounted) return;
+    await _launchScanner(_posBarcodeC);
+  }
+
   void _setFilter(String type) {
     setState(() {
       _reportFilter = type;
@@ -712,6 +724,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                 .toList(),
             onOpenTab: _openOnboardingTab,
             onAddFirstProduct: () => _showAddItemDialog(user),
+            onTryScanner: _onOnboardingTryScanner,
             onFinished: _finishOnboarding,
           ),
         ),
