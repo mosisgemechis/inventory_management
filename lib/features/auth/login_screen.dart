@@ -5,6 +5,8 @@ import 'package:provider/provider.dart';
 
 import '../../core/l10n/l10n.dart';
 import '../../core/services/auth_service.dart';
+import '../../core/utils/email_validator.dart';
+import '../../core/utils/user_messages.dart';
 import 'auth_ui.dart';
 import 'signup_screen.dart';
 import 'forgot_password_dialog.dart';
@@ -22,7 +24,18 @@ class _LoginScreenState extends State<LoginScreen> {
   bool _loading = false;
   bool _googleLoading = false;
   String? _error;
+  String? _identifierError;
   bool _obscure = true;
+
+  @override
+  void initState() {
+    super.initState();
+    _identifierController.addListener(_clearIdentifierError);
+  }
+
+  void _clearIdentifierError() {
+    if (_identifierError != null) setState(() => _identifierError = null);
+  }
 
   @override
   void dispose() {
@@ -32,20 +45,44 @@ class _LoginScreenState extends State<LoginScreen> {
   }
 
   Future<void> _handleLogin() async {
-    if (_identifierController.text.isEmpty || _passwordController.text.isEmpty) {
-      if (mounted) setState(() => _error = 'Please fill in all fields');
+    // Validate before any authentication request so a malformed email never
+    // reaches the local check or the GM backend.
+    final identifier = _identifierController.text.trim();
+    final identifierError = validateLoginIdentifier(identifier);
+    if (identifierError != null) {
+      if (mounted) {
+        setState(() {
+          _identifierError = identifierError;
+          _error = null;
+        });
+      }
+      return;
+    }
+    if (_passwordController.text.isEmpty) {
+      if (mounted) {
+        setState(() {
+          _identifierError = null;
+          _error = 'Please enter your password';
+        });
+      }
       return;
     }
 
-    if (mounted) setState(() { _loading = true; _error = null; });
+    if (mounted) {
+      setState(() {
+        _loading = true;
+        _identifierError = null;
+        _error = null;
+      });
+    }
     try {
       await Provider.of<AuthService>(context, listen: false).signIn(
-        _identifierController.text,
+        identifier,
         _passwordController.text,
       );
     } catch (e) {
       if (mounted) {
-        setState(() => _error = e.toString().contains(']') ? e.toString().split(']').last.trim() : e.toString());
+        setState(() => _error = describeError(e).oneLine);
       }
     } finally {
       if (mounted) setState(() => _loading = false);
@@ -78,11 +115,7 @@ class _LoginScreenState extends State<LoginScreen> {
       await Provider.of<AuthService>(context, listen: false).signInWithGoogle();
     } catch (e) {
       if (mounted) {
-        setState(() => _error = e
-            .toString()
-            .replaceFirst('Exception: ', '')
-            .replaceFirst('Exception', '')
-            .trim());
+        setState(() => _error = describeError(e).oneLine);
       }
     } finally {
       if (mounted) setState(() => _googleLoading = false);
@@ -133,6 +166,7 @@ class _LoginScreenState extends State<LoginScreen> {
                   icon: Icons.person_outline_rounded,
                   textInputAction: TextInputAction.next,
                   autofillHints: const [AutofillHints.username],
+                  errorText: _identifierError,
                 ),
                 const SizedBox(height: 14),
                 AuthTextField(

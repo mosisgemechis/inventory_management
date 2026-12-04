@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
 
+import '../utils/user_messages.dart';
+
 import '../services/auth_service.dart';
 
 /// Styled picker for choosing the new shop owner.
@@ -230,7 +232,7 @@ class _CreateAdminDialogState extends State<CreateAdminDialog> {
     } catch (e) {
       if (mounted) {
         setState(
-            () => _error = e.toString().replaceFirst('Exception: ', '').trim());
+            () => _error = describeError(e).oneLine);
       }
     } finally {
       if (mounted) setState(() => _busy = false);

@@ -15,6 +15,18 @@ class Settings(BaseSettings):
         "sqlite:///./inventory_backend.db"
     )
     
+    # Email deliverability + one-time-code delivery
+    EMAIL_DNS_CHECK_ENABLED: bool = True
+    EMAIL_DNS_TIMEOUT_SECONDS: float = 2.5
+    SMTP_HOST: str = ""
+    SMTP_PORT: int = 587
+    SMTP_USER: str = ""
+    SMTP_PASSWORD: str = ""
+    SMTP_FROM: str = ""
+    EMAIL_OTP_TTL_MINUTES: int = 10
+    EMAIL_OTP_MAX_ATTEMPTS: int = 5
+    EMAIL_OTP_RESEND_COOLDOWN_SECONDS: int = 60
+
     # Google OAuth client IDs accepted as ID-token audiences (comma separated)
     GOOGLE_CLIENT_IDS: str = ""
     GOOGLE_CLIENT_ID: str = ""

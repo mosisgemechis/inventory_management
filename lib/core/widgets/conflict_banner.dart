@@ -111,7 +111,7 @@ class _ConflictBannerState extends State<ConflictBanner> {
                       const SizedBox(width: 10),
                       Expanded(
                         child: Text(
-                          '$count unacknowledged sync ${count == 1 ? 'conflict' : 'conflicts'} require your attention',
+                          '$count ${count == 1 ? 'change needs' : 'changes need'} your review',
                           style: TextStyle(
                             color: bannerColor,
                             fontWeight: FontWeight.w700,

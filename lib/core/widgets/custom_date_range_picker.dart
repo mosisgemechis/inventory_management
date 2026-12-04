@@ -1,6 +1,5 @@
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
-import '../constants/colors.dart';
 
 class CustomDateRangeDialog extends StatefulWidget {
   final DateTime? initialStartDate;
@@ -83,8 +82,20 @@ class _CustomDateRangeDialogState extends State<CustomDateRangeDialog> {
 
   @override
   Widget build(BuildContext context) {
+    // Everything below is drawn from the active theme: the dialog used to be
+    // hard-coded white with black text, which turned into a glaring white card
+    // (and navy text on navy) in dark mode.
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final isDark = theme.brightness == Brightness.dark;
+    final onSurface = scheme.onSurface;
+    final onSurfaceVariant = scheme.onSurfaceVariant;
+    // Selected days: navy on light, a visible blue on the dark surface.
+    final selectedFill =
+        isDark ? const Color(0xFF2563EB) : const Color(0xFF0C1935);
+
     return Dialog(
-      backgroundColor: Colors.white,
+      backgroundColor: scheme.surface,
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
       child: ConstrainedBox(
         constraints: const BoxConstraints(maxWidth: 600),
@@ -103,8 +114,13 @@ class _CustomDateRangeDialogState extends State<CustomDateRangeDialog> {
                 children: [
                   const Icon(Icons.calendar_month_rounded, color: Colors.white, size: 20),
                   const SizedBox(width: 12),
-                  const Text("Custom Date Range", style: TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.bold)),
-                  const Spacer(),
+                  const Expanded(
+                    child: Text("Custom Date Range",
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.bold)),
+                  ),
+                  const SizedBox(width: 8),
                   IconButton(
                     icon: const Icon(Icons.close, color: Colors.white, size: 20),
                     padding: EdgeInsets.zero,
@@ -127,22 +143,22 @@ class _CustomDateRangeDialogState extends State<CustomDateRangeDialog> {
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            const Text("Start Date", style: TextStyle(color: AppColors.textMuted, fontSize: 12)),
+                            Text("Start Date", style: TextStyle(color: onSurfaceVariant, fontSize: 12)),
                             const SizedBox(height: 8),
-                            _buildInputBox(_start != null ? _tfFormat.format(_start!) : ''),
+                            _buildInputBox(context, _start != null ? _tfFormat.format(_start!) : ''),
                           ],
                         ),
                       ),
                       const SizedBox(width: 16),
-                      const Text("—", style: TextStyle(color: Colors.grey)),
+                      Text("—", style: TextStyle(color: onSurfaceVariant)),
                       const SizedBox(width: 16),
                       Expanded(
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            const Text("End Date", style: TextStyle(color: AppColors.textMuted, fontSize: 12)),
+                            Text("End Date", style: TextStyle(color: onSurfaceVariant, fontSize: 12)),
                             const SizedBox(height: 8),
-                            _buildInputBox(_end != null ? _tfFormat.format(_end!) : ''),
+                            _buildInputBox(context, _end != null ? _tfFormat.format(_end!) : ''),
                           ],
                         ),
                       ),
@@ -151,79 +167,121 @@ class _CustomDateRangeDialogState extends State<CustomDateRangeDialog> {
                   
                   const SizedBox(height: 24),
                   
-                  // dual calendar layout
-                  Row(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Expanded(child: _buildMonthCalendar(_leftMonth, isLeft: true)),
-                      const SizedBox(width: 16),
-                      Expanded(child: _buildMonthCalendar(_rightMonth, isLeft: false)),
-                    ],
-                  ),
+                  // Dual calendar on wide dialogs, one month on a phone: two
+                  // side-by-side calendars do not fit 7 day columns in ~280 px
+                  // and used to paint a "RIGHT OVERFLOWED" stripe.
+                  LayoutBuilder(builder: (context, constraints) {
+                    if (constraints.maxWidth < 520) {
+                      return _buildMonthCalendar(_leftMonth,
+                          isLeft: true,
+                          showBothArrows: true,
+                          scheme: scheme,
+                          isDark: isDark);
+                    }
+                    return Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Expanded(
+                            child: _buildMonthCalendar(_leftMonth,
+                                isLeft: true, scheme: scheme, isDark: isDark)),
+                        const SizedBox(width: 16),
+                        Expanded(
+                            child: _buildMonthCalendar(_rightMonth,
+                                isLeft: false, scheme: scheme, isDark: isDark)),
+                      ],
+                    );
+                  }),
                   
                   const SizedBox(height: 24),
                   
-                  // Summary and Actions Footer
-                  Row(
-                    children: [
-                      Expanded(
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-                          decoration: BoxDecoration(
-                            color: Colors.blue.withOpacity(0.05),
-                            borderRadius: BorderRadius.circular(8),
+                  // Summary and Actions Footer. On a phone the summary plus
+                  // both buttons do not fit side by side, so they stack.
+                  LayoutBuilder(builder: (context, constraints) {
+                    final summary = Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+                      decoration: BoxDecoration(
+                        color: scheme.primary.withOpacity(isDark ? 0.16 : 0.05),
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                      child: Row(
+                        children: [
+                          Icon(Icons.calculate_outlined, color: scheme.primary, size: 22),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text("Selected Range", style: TextStyle(color: onSurfaceVariant, fontSize: 10)),
+                                if (_start != null && _end != null)
+                                  Text("${_tfFormat.format(_start!)} - ${_tfFormat.format(_end!)} (${_end!.difference(_start!).inDays + 1} days)",
+                                      maxLines: 2,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(color: onSurface, fontSize: 13, fontWeight: FontWeight.bold))
+                                else
+                                  Text("Select start and end date", style: TextStyle(color: onSurfaceVariant, fontSize: 13)),
+                              ],
+                            ),
                           ),
-                          child: Row(
+                        ],
+                      ),
+                    );
+                    final cancelButton = TextButton(
+                      onPressed: () => Navigator.pop(context),
+                      style: TextButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 16),
+                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8), side: BorderSide(color: scheme.outlineVariant)),
+                      ),
+                      child: Text("Cancel", style: TextStyle(color: onSurface)),
+                    );
+                    final applyButton = ElevatedButton(
+                      onPressed: (_start != null && _end != null) ? () => Navigator.pop(context, DateTimeRange(start: _start!, end: _end!)) : null,
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: selectedFill,
+                        foregroundColor: Colors.white,
+                        padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 16),
+                        elevation: 0,
+                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+                      ),
+                      child: const Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                           Icon(Icons.check, size: 16),
+                           SizedBox(width: 8),
+                           Flexible(
+                             child: Text("Apply",
+                                 maxLines: 1,
+                                 overflow: TextOverflow.ellipsis),
+                           ),
+                        ],
+                      ),
+                    );
+
+                    if (constraints.maxWidth < 520) {
+                      return Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          summary,
+                          const SizedBox(height: 12),
+                          Row(
                             children: [
-                              const Icon(Icons.calculate_outlined, color: AppColors.secondary, size: 22),
-                              const SizedBox(width: 12),
-                              Expanded(
-                                child: Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: [
-                                    const Text("Selected Range", style: TextStyle(color: AppColors.textMuted, fontSize: 10)),
-                                    if (_start != null && _end != null)
-                                      Text("${_tfFormat.format(_start!)} - ${_tfFormat.format(_end!)} (${_end!.difference(_start!).inDays + 1} days)",
-                                          style: const TextStyle(color: Colors.black, fontSize: 13, fontWeight: FontWeight.bold))
-                                    else
-                                      const Text("Select start and end date", style: TextStyle(color: Colors.black87, fontSize: 13)),
-                                  ],
-                                ),
-                              ),
+                              Expanded(child: cancelButton),
+                              const SizedBox(width: 8),
+                              Expanded(child: applyButton),
                             ],
                           ),
-                        ),
-                      ),
-                      const SizedBox(width: 24),
-                      TextButton(
-                        onPressed: () => Navigator.pop(context),
-                        style: TextButton.styleFrom(
-                          padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 16),
-                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8), side: const BorderSide(color: Colors.grey)),
-                        ),
-                        child: const Text("Cancel", style: TextStyle(color: Colors.black87)),
-                      ),
-                      const SizedBox(width: 12),
-                      ElevatedButton(
-                        onPressed: (_start != null && _end != null) ? () => Navigator.pop(context, DateTimeRange(start: _start!, end: _end!)) : null,
-                        style: ElevatedButton.styleFrom(
-                          backgroundColor: const Color(0xFF0C1935),
-                          foregroundColor: Colors.white,
-                          padding: const EdgeInsets.symmetric(horizontal: 32, vertical: 16),
-                          elevation: 0,
-                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
-                        ),
-                        child: const Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                             Icon(Icons.check, size: 16),
-                             SizedBox(width: 8),
-                             Text("Apply"),
-                          ],
-                        ),
-                      ),
-                    ],
-                  ),
+                        ],
+                      );
+                    }
+                    return Row(
+                      children: [
+                        Expanded(child: summary),
+                        const SizedBox(width: 24),
+                        cancelButton,
+                        const SizedBox(width: 12),
+                        applyButton,
+                      ],
+                    );
+                  }),
                 ],
               ),
             ),
@@ -234,25 +292,37 @@ class _CustomDateRangeDialogState extends State<CustomDateRangeDialog> {
     );
   }
 
-  Widget _buildInputBox(String text) {
+  Widget _buildInputBox(BuildContext context, String text) {
+    final scheme = Theme.of(context).colorScheme;
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
       decoration: BoxDecoration(
-        border: Border.all(color: Colors.black12),
+        border: Border.all(color: scheme.outlineVariant),
         borderRadius: BorderRadius.circular(8),
       ),
       child: Row(
         children: [
-          const Icon(Icons.calendar_today_outlined, size: 16, color: Colors.black54),
+          Icon(Icons.calendar_today_outlined,
+              size: 16, color: scheme.onSurfaceVariant),
           const SizedBox(width: 12),
-          Text(text.isEmpty ? "Select date" : text, 
-             style: const TextStyle(color: Colors.black87, fontSize: 13)),
+          Expanded(
+            child: Text(text.isEmpty ? "Select date" : text,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                    color: text.isEmpty ? scheme.onSurfaceVariant : scheme.onSurface,
+                    fontSize: 13)),
+          ),
         ],
       ),
     );
   }
 
-  Widget _buildMonthCalendar(DateTime month, {required bool isLeft}) {
+  Widget _buildMonthCalendar(DateTime month,
+      {required bool isLeft,
+      bool showBothArrows = false,
+      required ColorScheme scheme,
+      required bool isDark}) {
     final daysInMonth = DateTime(month.year, month.month + 1, 0).day;
     final firstWeekday = DateTime(month.year, month.month, 1).weekday; // 1=Mon, 7=Sun
     final dayOffset = firstWeekday == 7 ? 0 : firstWeekday;
@@ -264,13 +334,30 @@ class _CustomDateRangeDialogState extends State<CustomDateRangeDialog> {
         Row(
           mainAxisAlignment: MainAxisAlignment.spaceBetween,
           children: [
-            isLeft 
-              ? IconButton(icon: const Icon(Icons.chevron_left), onPressed: _prevMonth)
-              : const SizedBox(width: 48),
-            Text(DateFormat('MMMM yyyy').format(month), style: const TextStyle(color: Colors.black87, fontWeight: FontWeight.bold, fontSize: 14)),
-            !isLeft
-              ? IconButton(icon: const Icon(Icons.chevron_right), onPressed: _nextMonth)
-              : const SizedBox(width: 48),
+            (isLeft || showBothArrows)
+              ? IconButton(
+                  icon: const Icon(Icons.chevron_left),
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+                  onPressed: _prevMonth)
+              : const SizedBox(width: 32),
+            Flexible(
+              child: Text(DateFormat('MMMM yyyy').format(month),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                      color: scheme.onSurface,
+                      fontWeight: FontWeight.bold,
+                      fontSize: 13)),
+            ),
+            (!isLeft || showBothArrows)
+              ? IconButton(
+                  icon: const Icon(Icons.chevron_right),
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+                  onPressed: _nextMonth)
+              : const SizedBox(width: 32),
           ],
         ),
         const SizedBox(height: 12),
@@ -278,7 +365,11 @@ class _CustomDateRangeDialogState extends State<CustomDateRangeDialog> {
         Row(
           mainAxisAlignment: MainAxisAlignment.spaceAround,
           children: const ['Su', 'Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa']
-            .map((w) => Text(w, style: const TextStyle(color: Colors.black54, fontSize: 12, fontWeight: FontWeight.bold)))
+            .map((w) => Text(w,
+                style: TextStyle(
+                    color: scheme.onSurfaceVariant,
+                    fontSize: 12,
+                    fontWeight: FontWeight.bold)))
             .toList(),
         ),
         const SizedBox(height: 8),
@@ -303,14 +394,10 @@ class _CustomDateRangeDialogState extends State<CustomDateRangeDialog> {
             final inR = _isInRange(date);
             final isToday = _isSameDay(date, DateTime.now());
 
-            Color? bgColor;
-            Color textColor = Colors.black87;
+            Color textColor = scheme.onSurface;
 
             if (isS || isE) {
-              bgColor = const Color(0xFF0C1935);
               textColor = Colors.white;
-            } else if (inR) {
-              bgColor = Colors.blue.withOpacity(0.1);
             }
 
             BorderRadius? br;
@@ -326,22 +413,33 @@ class _CustomDateRangeDialogState extends State<CustomDateRangeDialog> {
               onTap: () => _handleDayTap(date),
               child: Container(
                 decoration: BoxDecoration(
-                  color: inR ? Colors.blue.withOpacity(0.1) : Colors.transparent,
+                  color: inR
+                      ? scheme.primary.withOpacity(isDark ? 0.22 : 0.1)
+                      : Colors.transparent,
                   // If it's the exact edge, draw circle
                 ),
                 child: Center(
-                  child: Container(
-                    width: 32,
-                    height: 32,
-                    decoration: BoxDecoration(
-                      color: (isS || isE) ? const Color(0xFF0C1935) : Colors.transparent,
-                      shape: BoxShape.circle,
-                    ),
-                    child: Center(
-                      child: Text('$dayIndex', style: TextStyle(
-                        color: textColor, 
-                        fontWeight: isS || isE || isToday ? FontWeight.bold : FontWeight.normal
-                      )),
+                  // Scale the day bubble down instead of painting outside a
+                  // narrow calendar cell.
+                  child: FittedBox(
+                    fit: BoxFit.scaleDown,
+                    child: Container(
+                      width: 32,
+                      height: 32,
+                      decoration: BoxDecoration(
+                        color: (isS || isE)
+                            ? (isDark
+                                ? const Color(0xFF2563EB)
+                                : const Color(0xFF0C1935))
+                            : Colors.transparent,
+                        shape: BoxShape.circle,
+                      ),
+                      child: Center(
+                        child: Text('$dayIndex', style: TextStyle(
+                          color: textColor,
+                          fontWeight: isS || isE || isToday ? FontWeight.bold : FontWeight.normal
+                        )),
+                      ),
                     ),
                   ),
                 ),

@@ -32,8 +32,16 @@ from app.schemas.auth import (
     RecoveryRequest, RecoveryConfirmRequest,
     DeletionVerifyRequest, DeletionConfirmRequest, UsernameUpdateRequest,
     TransferOwnerRequest, CreateAdminRequest,
+    SendVerificationOtpRequest, VerifyEmailOtpRequest, VerifyEmailOtpResponse,
 )
-from app.services import auth_service, email_service, google_token, identity_service
+from app.services import (
+    auth_service,
+    dns_service,
+    email_otp_service,
+    email_service,
+    google_token,
+    identity_service,
+)
 from app.services.google_token import GoogleTokenError, verify_google_id_token
 from app.config.settings import settings
 
@@ -71,6 +79,18 @@ def register_business(payload: BusinessRegisterRequest, db: Session = Depends(ge
             status_code=429,
             detail="Too many registration attempts. Please try again later.",
         )
+    _require_deliverable_email(clean_email)
+
+    verification_token = (payload.email_verification_token or "").strip()
+    if verification_token and not auth_service.email_verification_token_matches(
+        verification_token, clean_email
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Your email verification expired. Verify your email again.",
+        )
+    email_verified = bool(verification_token)
+
     op_id = str(uuid.uuid4())
     print(f"[REGISTRATION TRACE]\noperation_id={op_id}\nemail={clean_email}\nbusiness_id={payload.business_id}\nuser_id={payload.user_id}\nstage=REGISTRATION_STARTED")
 
@@ -125,8 +145,19 @@ def register_business(payload: BusinessRegisterRequest, db: Session = Depends(ge
             platform=payload.platform,
         )
 
+        user.is_email_verified = email_verified
         branch = identity_service.create_default_branch(db, biz.id)
         db.commit()
+
+        otp_payload: Optional[dict] = None
+        if not email_verified:
+            try:
+                otp_payload = _issue_verification_code(db, clean_email)
+            except Exception as otp_err:
+                print(
+                    f"[REGISTRATION TRACE]\noperation_id={op_id}"
+                    f"\nstage=OTP_SEND_FAILED\nreason={otp_err}"
+                )
 
         print(f"[REGISTRATION TRACE]\noperation_id={op_id}\nstage=BUSINESS_INSERT_COMMITTED\nstage=REGISTRATION_COMPLETED")
         print(f"[AUTH CLOUD REGISTER DEBUG] Registration succeeded: business_id={biz.id} user_id={user.id} device_id={device.id} branch_id={branch.id}")
@@ -136,6 +167,14 @@ def register_business(payload: BusinessRegisterRequest, db: Session = Depends(ge
             user_id=user.id,
             device_id=device.id,
             branch_id=branch.id,
+            email_verified=email_verified,
+            verification_required=not email_verified,
+            otp_sent=bool(otp_payload and otp_payload.get("sent")),
+            message=(
+                "Business registered successfully."
+                if email_verified
+                else "Account created. Enter the 6-digit code sent to your email to finish."
+            ),
         )
 
     except IntegrityError as ie:
@@ -152,6 +191,78 @@ def register_business(payload: BusinessRegisterRequest, db: Session = Depends(ge
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Registration failed: {str(e)}",
         )
+
+
+def _require_deliverable_email(email: str) -> None:
+    """Rejects domains that cannot receive mail with a 422 field error."""
+    try:
+        dns_service.validate_email_domain(email)
+    except dns_service.EmailDomainError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+
+def _issue_verification_code(db: Session, email: str) -> dict:
+    """Creates and emails a signup code, returning the client-facing payload."""
+    _record, code = email_otp_service.issue_otp(db, email)
+    delivered = email_service.send_email_verification_otp(email, code)
+    payload = {
+        "sent": True,
+        "email": email,
+        "delivered": delivered,
+        "expires_in": int(settings.EMAIL_OTP_TTL_MINUTES) * 60,
+        "resend_after": int(settings.EMAIL_OTP_RESEND_COOLDOWN_SECONDS),
+    }
+    # The dev fallback (no SMTP configured) also logs the code to the console.
+    if not delivered and settings.ENVIRONMENT.strip().lower() != "production":
+        payload["debug_code"] = code
+    return payload
+
+
+@router.post("/send-verification-otp")
+def send_verification_otp(
+    payload: SendVerificationOtpRequest, db: Session = Depends(get_db)
+):
+    """Sends (or resends) a 6-digit code for a signup email address."""
+    email = payload.email.strip().lower()
+    _require_deliverable_email(email)
+    if _rate_limited(f"verification-otp:{email}"):
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many verification codes requested. Please try again later.",
+        )
+    try:
+        return _issue_verification_code(db, email)
+    except email_otp_service.OtpCooldownError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=str(exc),
+            headers={"Retry-After": str(exc.retry_after)},
+        )
+
+
+@router.post("/verify-email-otp", response_model=VerifyEmailOtpResponse)
+def verify_email_otp(
+    payload: VerifyEmailOtpRequest, db: Session = Depends(get_db)
+):
+    """Verifies a signup code and returns short-lived proof for /auth/register."""
+    email = payload.email.strip().lower()
+    try:
+        email_otp_service.verify_otp(db, email, payload.code)
+    except email_otp_service.OtpLockedError as exc:
+        raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=str(exc))
+    except email_otp_service.OtpExpiredError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)
+        )
+    except email_otp_service.OtpInvalidError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+
+    token = auth_service.create_email_verification_token(email)
+    return VerifyEmailOtpResponse(
+        email=email,
+        verification_token=token,
+        expires_in=auth_service.EMAIL_VERIFICATION_TOKEN_MINUTES * 60,
+    )
 
 
 def _release_inactive_business_email(db: Session, email: str) -> None:
@@ -296,6 +407,7 @@ def login(payload: LoginRequest, db: Session = Depends(get_db)):
             permissions=user.permissions,
             oauth_provider=user.oauth_provider,
             oauth_id=user.oauth_id,
+            email_verified=bool(getattr(user, "is_email_verified", False)),
         ),
         business=BusinessInfo(
             id=biz.id,
@@ -812,8 +924,7 @@ def set_recovery_email(
     """
     user = _current_user(db, authorization)
     email = payload.email.strip().lower()
-    if "@" not in email or "." not in email.split("@")[-1]:
-        raise HTTPException(status_code=400, detail="Enter a valid email address.")
+    _require_deliverable_email(email)
     if email == (user.email or "").strip().lower():
         raise HTTPException(
             status_code=400,
@@ -890,6 +1001,8 @@ def request_recovery(payload: RecoveryRequest, db: Session = Depends(get_db)):
     identifier = payload.identifier.strip().lower()
     if _rate_limited(f"recovery-request:{identifier}"):
         raise HTTPException(status_code=429, detail="Too many requests. Please try again later.")
+    if "@" in identifier:
+        _require_deliverable_email(identifier)
 
     user = (
         db.query(BackendUser)

@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
 
+import '../utils/user_messages.dart';
+
 import '../constants/colors.dart';
 import '../services/auth_service.dart';
 import 'change_password_dialog.dart';
@@ -79,7 +81,7 @@ class _AccountSecurityDialogState extends State<AccountSecurityDialog> {
   }
 
   String _clean(Object e) =>
-      e.toString().replaceFirst('Exception: ', '').trim();
+      describeError(e).oneLine;
 
   void _startAddLogin() {
     // Never pre-fill a generated placeholder username.

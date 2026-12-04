@@ -39,6 +39,7 @@ for _name in ("stdout", "stderr"):
 from app.models import outbox       # noqa: F401
 from app.models import identity     # noqa: F401
 from app.models import business_data # noqa: F401
+from app.models import email_verification # noqa: F401
 
 from app.routes import sync, auth, devices
 
@@ -73,6 +74,8 @@ def _run_migrations():
             ("backend_users", "password_set_at", "DATETIME"),
             ("backend_users", "deletion_token_hash", "VARCHAR(128)"),
             ("backend_users", "deletion_token_expires_at", "DATETIME"),
+            # Grandfather accounts created before email verification existed.
+            ("backend_users", "is_email_verified", "BOOLEAN DEFAULT 1"),
             ("subscriptions", "pending_plan", "VARCHAR(32)"),
             ("subscriptions", "pending_effective_date", "DATETIME"),
             ("subscriptions", "pending_add_ons", "TEXT"),

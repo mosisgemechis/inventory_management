@@ -3,6 +3,7 @@ import 'package:drift/drift.dart';
 import 'package:flutter/foundation.dart';
 
 import '../db/app_database.dart';
+import '../utils/user_messages.dart';
 import 'auth_service.dart';
 import 'sync/device_id_service.dart';
 
@@ -257,6 +258,15 @@ class ConflictService {
 
       if (shopId.isEmpty) return;
 
+      // Backend notifications may carry raw rejection text. Translate it here
+      // so a business user never sees technical synchronisation wording.
+      final rawBody =
+          payload['body']?.toString() ?? payload['message']?.toString() ?? '';
+      final friendlyBody = looksTechnical(rawBody)
+          ? humanizeConflictReason(
+              extra['rejection_reason']?.toString() ?? rawBody)
+          : rawBody;
+
       await record(
         conflictId: conflictId,
         shopId: shopId,
@@ -265,8 +275,8 @@ class ConflictService {
         affectedEntityType: entityType,
         affectedEntityId: entityId,
         affectedEntityName: entityName,
-        title: payload['title']?.toString() ?? 'Sync Conflict',
-        body: payload['body']?.toString() ?? payload['message']?.toString() ?? '',
+        title: payload['title']?.toString() ?? 'Change needs review',
+        body: friendlyBody,
         whatHappened: whatHappened,
         whatSystemDid: whatSystemDid,
         requiredAction: requiredActionStr,

@@ -1,4 +1,6 @@
 import 'package:flutter/material.dart';
+
+import '../utils/user_messages.dart';
 import 'package:provider/provider.dart';
 import '../constants/colors.dart';
 import '../services/auth_service.dart';
@@ -71,7 +73,7 @@ class _ChangePasswordDialogState extends State<ChangePasswordDialog> {
     } catch (e) {
       if (mounted) {
         setState(() {
-          _errorMessage = e.toString().replaceAll('Exception: ', '');
+          _errorMessage = describeError(e).oneLine;
           _isLoading = false;
         });
       }

@@ -360,6 +360,13 @@ class ImportService {
           if (qty > 0) {
             final batchId = 'BATCH-IMPORT-${DateTime.now().millisecondsSinceEpoch}-$i';
             final expiry = _asDateTime(data['expiryDate']);
+            // Batch labels are generated automatically unless the imported file
+            // carries an explicit historical batch number.
+            final importedBatch = _asTrimmedString(data['batchNumber']);
+            final batchLabel =
+                (importedBatch == null || importedBatch.isEmpty)
+                    ? 'B-$batchId'
+                    : importedBatch;
             
             await _db.db.into(_db.db.batches).insert(
               BatchesCompanion.insert(
@@ -370,7 +377,7 @@ class ImportService {
                 buyingPrice: _asDouble(data['buyingPrice']),
                 sellingPrice: Value(_asDouble(data['sellingPrice'])),
                 expiryDate: Value(expiry),
-                batchNumber: Value(_asTrimmedString(data['batchNumber'])),
+                batchNumber: Value(batchLabel),
                 timestamp: DateTime.now().toUtc(),
                 branchId: Value(branchId),
                 type: const Value('import'),
@@ -394,7 +401,7 @@ class ImportService {
                 'buyingPrice': _asDouble(data['buyingPrice']),
                 'sellingPrice': _asDouble(data['sellingPrice']),
                 'expiryDate': expiry?.toUtc().toIso8601String(),
-                'batchNumber': _asTrimmedString(data['batchNumber']),
+                'batchNumber': batchLabel,
                 'timestamp': DateTime.now().toUtc().toIso8601String(),
                 'branchId': branchId,
                 'type': 'import',

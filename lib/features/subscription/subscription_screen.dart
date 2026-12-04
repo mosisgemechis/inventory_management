@@ -2249,10 +2249,13 @@ _PlanSpec _specFor(SubscriptionPlan plan) {
           _PlanHighlight(Icons.space_dashboard_rounded, "Central dashboard"),
           _PlanHighlight(Icons.analytics_rounded, "Branch-level analytics"),
           _PlanHighlight(
+              Icons.insights_rounded, "Advanced analytics included"),
+          _PlanHighlight(
               Icons.verified_user_rounded, "Audit history for every branch"),
         ],
         everything: [
           "Everything in Business",
+          "Advanced analytics and advanced reports included",
           "Audit history across every branch",
           "Branch performance comparisons",
           "Dedicated onboarding support",

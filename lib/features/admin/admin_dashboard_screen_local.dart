@@ -9,6 +9,7 @@ import '../../core/services/database_service.dart';
 import '../../core/services/import_service.dart';
 import '../../core/services/bulk_import/import_models.dart';
 import '../../core/widgets/bulk_import_landing_dialog.dart';
+import '../../core/utils/user_messages.dart';
 import '../../core/widgets/import_validation_summary_dialog.dart';
 import '../../core/widgets/import_progress_dialog.dart';
 import '../../core/widgets/import_duplicate_resolver.dart';
@@ -215,7 +216,8 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
       LoadingOverlay.hide(context);
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text("Import Processing Error: $e"),
+          content: Text(describeError(e,
+              action: 'Check the file and try importing again.').oneLine),
           backgroundColor: AppColors.danger,
         ),
       );

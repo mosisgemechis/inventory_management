@@ -6,10 +6,11 @@ import '../services/sync/connection_service.dart';
 import '../services/notification_service.dart';
 import '../services/auth_service.dart';
 import '../services/identity_service.dart';
+import '../services/subscription_service.dart';
 import '../models/models.dart';
 import '../utils/perf_logger.dart';
 
-class SystemProvider with ChangeNotifier {
+class SystemProvider with ChangeNotifier, WidgetsBindingObserver {
   bool _isDbReady = false;
   bool get isDbReady => _isDbReady;
 
@@ -28,6 +29,10 @@ class SystemProvider with ChangeNotifier {
   Future<void> initialize() async {
     final sw = Stopwatch()..start();
     _isDbReady = true;
+
+    // Observe app resume so sync recovers after the OS froze timers/sockets
+    // (Windows sleep, Android backgrounding) without an app restart.
+    WidgetsBinding.instance.addObserver(this);
 
     // 2. Identity Service (app_settings key/value)
     _identity = IdentityService(DatabaseService());
@@ -70,7 +75,7 @@ class SystemProvider with ChangeNotifier {
 
     // Bind to shop once auth session is loaded
     final auth = AuthService();
-    auth.initialization.then((_) {
+    auth.initialization.then((_) async {
       final user = auth.user;
       final shopId = user?.shopId;
       if (shopId != null && shopId.isNotEmpty) {
@@ -78,6 +83,7 @@ class SystemProvider with ChangeNotifier {
           // ignore: unawaited_futures
           _notifications?.startForShop(shopId);
         }
+        await refreshSubscription();
       }
     });
 
@@ -85,8 +91,41 @@ class SystemProvider with ChangeNotifier {
     PerfLogger.logPerformance('SystemProvider initialize total', sw.elapsedMilliseconds);
   }
 
+  /// Loads (or refreshes) the authoritative subscription for the signed-in
+  /// shop. Called after login, on startup, on resume and after reconnecting so
+  /// plans, add-ons and expiry never stay stale in a long-running session.
+  Future<void> refreshSubscription() async {
+    final shopId = AuthService().user?.shopId;
+    if (shopId == null || shopId.isEmpty) return;
+    try {
+      await subscriptionService.initialize(shopId);
+    } catch (e) {
+      debugPrint('[SystemProvider] subscription refresh failed: $e');
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state != AppLifecycleState.resumed) return;
+    debugPrint('[SystemProvider] App resumed — probing backend and resuming sync');
+    unawaited(_resumeAfterBackground());
+  }
+
+  Future<void> _resumeAfterBackground() async {
+    try {
+      await _connection?.refreshConnectivity(force: true);
+    } catch (e) {
+      debugPrint('[SystemProvider] resume connectivity probe failed: $e');
+    }
+    // A token may have expired while the device slept.
+    _syncEngine?.resetAuthFailed();
+    await _syncEngine?.syncNow();
+    await refreshSubscription();
+  }
+
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _syncEngine?.dispose();
     _connection?.dispose();
     _notifications?.dispose();
@@ -106,5 +145,6 @@ class SystemProvider with ChangeNotifier {
     _syncEngine?.start();
     unawaited(_syncEngine?.pullInitialData());
     _syncEngine?.syncNow();
+    unawaited(refreshSubscription());
   }
 }

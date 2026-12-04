@@ -3,6 +3,7 @@ import 'package:flutter_animate/flutter_animate.dart';
 import 'package:provider/provider.dart';
 
 import '../../core/services/auth_service.dart';
+import '../../core/utils/user_messages.dart';
 import 'auth_ui.dart';
 import 'password_checklist.dart';
 
@@ -71,7 +72,7 @@ class _SecuritySetupScreenState extends State<SecuritySetupScreen> {
     } catch (e) {
       if (mounted) {
         setState(() =>
-            _error = e.toString().replaceFirst('Exception: ', '').trim());
+            _error = describeError(e).oneLine);
       }
     } finally {
       if (mounted) setState(() => _saving = false);

@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../../core/services/auth_service.dart';
+import '../../core/utils/user_messages.dart';
 
 /// Password reset for the account currently being signed in.
 ///
@@ -36,7 +37,7 @@ class _ForgotPasswordDialogState extends State<ForgotPasswordDialog> {
   }
 
   String _clean(Object e) =>
-      e.toString().replaceFirst('Exception: ', '').trim();
+      describeError(e).oneLine;
 
   Future<void> _send() async {
     setState(() {

@@ -18,6 +18,7 @@ import 'sync/bootstrap_sync_service.dart';
 import 'google_oauth.dart';
 import 'subscription_service.dart';
 import '../utils/perf_logger.dart';
+import '../utils/email_validator.dart';
 import '../../main.dart';
 import '../config/app_config.dart';
 import '../config/navigation.dart';
@@ -48,7 +49,8 @@ class AuthService with ChangeNotifier {
   bool get initialized => _initialized;
   bool get isReady => true;
 
-  Future<void> syncStaffIdentities(String shopId) async {} // Stubbed for offline operation
+  Future<void> syncStaffIdentities(
+      String shopId) async {} // Stubbed for offline operation
 
   final Completer<void> _initCompleter = Completer<void>();
   Future<void> get initialization => _initCompleter.future;
@@ -91,7 +93,6 @@ class AuthService with ChangeNotifier {
     });
   }
 
-
   Future<void> loadSession() async {
     debugPrint("OFFLINE MODE: Loading local enterprise session...");
     final sw = Stopwatch()..start();
@@ -100,7 +101,8 @@ class AuthService with ChangeNotifier {
     try {
       final cachedSw = Stopwatch()..start();
       final userMap = await DatabaseService().getCachedUser();
-      PerfLogger.logPerformance('Auth cached user lookup', cachedSw.elapsedMilliseconds);
+      PerfLogger.logPerformance(
+          'Auth cached user lookup', cachedSw.elapsedMilliseconds);
       if (userMap != null) {
         _user = AppUser.fromMap(userMap, userMap['uid']);
         _bindLiveUserUpdates();
@@ -108,11 +110,13 @@ class AuthService with ChangeNotifier {
         // 2. Seed the database with a default Admin only when no cached session exists.
         final seedSw = Stopwatch()..start();
         await _seedDefaultAdmin();
-        PerfLogger.logPerformance('Auth seed default admin', seedSw.elapsedMilliseconds);
+        PerfLogger.logPerformance(
+            'Auth seed default admin', seedSw.elapsedMilliseconds);
 
         final refreshSw = Stopwatch()..start();
         final seededUserMap = await DatabaseService().getCachedUser();
-        PerfLogger.logPerformance('Auth seeded session lookup', refreshSw.elapsedMilliseconds);
+        PerfLogger.logPerformance(
+            'Auth seeded session lookup', refreshSw.elapsedMilliseconds);
         if (seededUserMap != null) {
           _user = AppUser.fromMap(seededUserMap, seededUserMap['uid']);
           _bindLiveUserUpdates();
@@ -143,7 +147,8 @@ class AuthService with ChangeNotifier {
       final db = DatabaseService();
       final users = await db.query('users', limit: 1);
       if (users.isEmpty) {
-        debugPrint("OFFLINE MODE: No users found. Seeding enterprise administrator...");
+        debugPrint(
+            "OFFLINE MODE: No users found. Seeding enterprise administrator...");
         final adminData = {
           'uid': 'admin-uuid-001',
           'email': 'admin@pos.erp',
@@ -166,7 +171,10 @@ class AuthService with ChangeNotifier {
     }
   }
 
-  Future<void> signIn(String identifier, String password, {ConnectionService? connectionService, ApiAuthClient? authClient, String? businessId}) async {
+  Future<void> signIn(String identifier, String password,
+      {ConnectionService? connectionService,
+      ApiAuthClient? authClient,
+      String? businessId}) async {
     await initialization;
 
     final inputLower = identifier.trim().toLowerCase();
@@ -184,7 +192,8 @@ class AuthService with ChangeNotifier {
     final connection = connectionService ?? ConnectionService();
     final isOnline = await connection.checkBackendReachability(force: true);
     final hasNet = await connection.hasNetworkInterface();
-    debugPrint('[AUTH TRACE] Backend reachable = $isOnline, networkInterface = $hasNet');
+    debugPrint(
+        '[AUTH TRACE] Backend reachable = $isOnline, networkInterface = $hasNet');
     final tryCloud = isOnline;
     debugPrint('[AUTH] Network status: ${tryCloud ? "ONLINE" : "OFFLINE"}');
 
@@ -198,10 +207,11 @@ class AuthService with ChangeNotifier {
         final resolvedUrl = connection.baseUrl;
         AppConfig.setApiBaseUrl(resolvedUrl);
         debugPrint('[AUTH] Attempting cloud login via $resolvedUrl');
-        final client = authClient ?? ApiAuthClient(
-          baseUrl: resolvedUrl,
-          identityService: IdentityService(DatabaseService()),
-        );
+        final client = authClient ??
+            ApiAuthClient(
+              baseUrl: resolvedUrl,
+              identityService: IdentityService(DatabaseService()),
+            );
         final deviceUuid = await DeviceIdService.getOrCreate();
         final cloudResp = await client.login(
           email: inputLower,
@@ -214,13 +224,17 @@ class AuthService with ChangeNotifier {
         final token = cloudResp['access_token']?.toString();
         debugPrint('[AUTH TRACE] Login response status = 200');
         debugPrint('[AUTH TRACE] Cloud authentication success = true');
-        debugPrint('[AUTH TRACE] Token received = ${token != null && token.isNotEmpty}');
+        debugPrint(
+            '[AUTH TRACE] Token received = ${token != null && token.isNotEmpty}');
 
         final cloudUser = cloudResp['user'] as Map<String, dynamic>?;
         final cloudUserId = cloudUser?['id']?.toString();
-        final cloudShopId = cloudResp['business']?['id']?.toString() ?? cloudUser?['shopId']?.toString() ?? 'shop-cloud-001';
+        final cloudShopId = cloudResp['business']?['id']?.toString() ??
+            cloudUser?['shopId']?.toString() ??
+            'shop-cloud-001';
 
-        debugPrint('[AUTH TRACE] Authenticated user id = ${cloudUserId ?? "unknown"}');
+        debugPrint(
+            '[AUTH TRACE] Authenticated user id = ${cloudUserId ?? "unknown"}');
         debugPrint('[AUTH TRACE] Business id = $cloudShopId');
 
         debugPrint('[STAFF LOGIN TRACE]');
@@ -236,11 +250,14 @@ class AuthService with ChangeNotifier {
             where: 'username = ? OR email = ? OR cloud_user_id = ?',
             whereArgs: [inputLower, inputLower, cloudUserId ?? '']);
 
-        debugPrint('[AUTH] Local user ${localUsers.isNotEmpty ? "found" : "not found"} — upserting');
+        debugPrint(
+            '[AUTH] Local user ${localUsers.isNotEmpty ? "found" : "not found"} — upserting');
 
         final targetUid = (cloudUserId != null && cloudUserId.isNotEmpty)
             ? cloudUserId
-            : (localUsers.isNotEmpty ? localUsers.first['uid']?.toString() ?? const Uuid().v4() : const Uuid().v4());
+            : (localUsers.isNotEmpty
+                ? localUsers.first['uid']?.toString() ?? const Uuid().v4()
+                : const Uuid().v4());
 
         final rolesList = cloudUser?['roles'] is List
             ? (cloudUser!['roles'] as List).map((e) => e.toString()).toList()
@@ -249,13 +266,19 @@ class AuthService with ChangeNotifier {
         final Map<String, dynamic> userData = {
           'uid': targetUid,
           'email': cloudUser?['email']?.toString() ?? inputLower,
-          'username': cloudUser?['username']?.toString() ?? inputLower.split('@')[0],
+          'username':
+              cloudUser?['username']?.toString() ?? inputLower.split('@')[0],
           'fullName': cloudUser?['name']?.toString() ?? '',
           'roles': rolesList,
           'shopId': cloudShopId,
-          'branchId': cloudUser?['branch_id']?.toString() ?? cloudUser?['branchId']?.toString() ?? 'main',
-          'branchName': cloudUser?['branch_name']?.toString() ?? cloudUser?['branchName']?.toString() ?? 'Main Branch',
-          'permissions': cloudUser?['permissions'] ?? jsonEncode({for (var p in AppUser.allPermissions) p: true}),
+          'branchId': cloudUser?['branch_id']?.toString() ??
+              cloudUser?['branchId']?.toString() ??
+              'main',
+          'branchName': cloudUser?['branch_name']?.toString() ??
+              cloudUser?['branchName']?.toString() ??
+              'Main Branch',
+          'permissions': cloudUser?['permissions'] ??
+              jsonEncode({for (var p in AppUser.allPermissions) p: true}),
           'passwordHash': hashedInput,
           'isActive': true,
           'cloudUserId': cloudUserId ?? targetUid,
@@ -264,21 +287,28 @@ class AuthService with ChangeNotifier {
         };
         await DatabaseService().saveUserRecord(userData);
 
-        final currency = await DatabaseService().getSetting('currency') ?? 'USD';
-        final Map<String, dynamic> userWithCurrency = <String, dynamic>{...userData, 'currency': currency};
-        final newUser = AppUser.fromMap(userWithCurrency, userData['uid'].toString());
+        final currency = await DatabaseService().resolveUserCurrency(
+            userData['uid']?.toString() ?? '',
+            stored: userData['currency']?.toString());
+        final Map<String, dynamic> userWithCurrency = <String, dynamic>{
+          ...userData,
+          'currency': currency
+        };
+        final newUser =
+            AppUser.fromMap(userWithCurrency, userData['uid'].toString());
 
         _user = newUser;
         _bindLiveUserUpdates();
         await DatabaseService().cacheUser(userWithCurrency);
 
-
         // Immediately run authenticated bootstrap sync & resume sync engine after online login
         systemProvider?.resumeSync();
-        unawaited(BootstrapSyncService(connectionService: connection).runBootstrapSync());
+        unawaited(BootstrapSyncService(connectionService: connection)
+            .runBootstrapSync());
 
         _safeNotify();
-        debugPrint("[AUTH] ONLINE AUTH: Login successful & cloud user linked for $identifier");
+        debugPrint(
+            "[AUTH] ONLINE AUTH: Login successful & cloud user linked for $identifier");
         return;
       } catch (e) {
         final errStr = e.toString().toLowerCase();
@@ -294,23 +324,31 @@ class AuthService with ChangeNotifier {
             errStr.contains('shop account is deactivated');
 
         if (isAuthoritativeRejection) {
-          debugPrint('[AUTH] [SECURITY] Cloud returned authoritative rejection — NOT falling back to local auth. reason=${e.toString().replaceAll('\n', ' ')}');
-          debugPrint('[STAFF LOGIN TRACE]\nstage=LOGIN_FAILURE\nreason=authoritative_cloud_rejection');
+          debugPrint(
+              '[AUTH] [SECURITY] Cloud returned authoritative rejection — NOT falling back to local auth. reason=${e.toString().replaceAll('\n', ' ')}');
+          debugPrint(
+              '[STAFF LOGIN TRACE]\nstage=LOGIN_FAILURE\nreason=authoritative_cloud_rejection');
           rethrow;
         }
-        if (errStr.contains('socketexception') || errStr.contains('connection refused') || errStr.contains('timeout')) {
-          debugPrint('[AUTH] Network connection failed — re-discovering backend...');
+        if (errStr.contains('socketexception') ||
+            errStr.contains('connection refused') ||
+            errStr.contains('timeout')) {
+          debugPrint(
+              '[AUTH] Network connection failed — re-discovering backend...');
           // Force a fresh discovery. This clears stale cache AND the scan cooldown
           // so the subnet probe can find the backend at the Wi-Fi IP.
-          final rediscovered = await connection.checkBackendReachability(force: true);
+          final rediscovered =
+              await connection.checkBackendReachability(force: true);
           final freshUrl = connection.baseUrl;
           AppConfig.setApiBaseUrl(freshUrl);
-          debugPrint('[AUTH] Retrying cloud login with re-discovered URL = $freshUrl (reachable=$rediscovered)');
+          debugPrint(
+              '[AUTH] Retrying cloud login with re-discovered URL = $freshUrl (reachable=$rediscovered)');
           try {
-            final retryClient = authClient ?? ApiAuthClient(
-              baseUrl: freshUrl,
-              identityService: IdentityService(DatabaseService()),
-            );
+            final retryClient = authClient ??
+                ApiAuthClient(
+                  baseUrl: freshUrl,
+                  identityService: IdentityService(DatabaseService()),
+                );
             final deviceUuid = await DeviceIdService.getOrCreate();
             final cloudResp = await retryClient.login(
               email: inputLower,
@@ -320,10 +358,13 @@ class AuthService with ChangeNotifier {
             );
 
             connection.reportSuccess();
-            debugPrint('[AUTH TRACE] Login response status = 200 (on discovery retry)');
+            debugPrint(
+                '[AUTH TRACE] Login response status = 200 (on discovery retry)');
             final cloudUser = cloudResp['user'] as Map<String, dynamic>?;
             final cloudUserId = cloudUser?['id']?.toString();
-            final cloudShopId = cloudResp['business']?['id']?.toString() ?? cloudUser?['shopId']?.toString() ?? 'shop-cloud-001';
+            final cloudShopId = cloudResp['business']?['id']?.toString() ??
+                cloudUser?['shopId']?.toString() ??
+                'shop-cloud-001';
 
             final localUsers = await DatabaseService().query('users',
                 where: 'username = ? OR email = ? OR cloud_user_id = ?',
@@ -331,22 +372,32 @@ class AuthService with ChangeNotifier {
 
             final targetUid = (cloudUserId != null && cloudUserId.isNotEmpty)
                 ? cloudUserId
-                : (localUsers.isNotEmpty ? localUsers.first['uid']?.toString() ?? const Uuid().v4() : const Uuid().v4());
+                : (localUsers.isNotEmpty
+                    ? localUsers.first['uid']?.toString() ?? const Uuid().v4()
+                    : const Uuid().v4());
 
             final rolesList = cloudUser?['roles'] is List
-                ? (cloudUser!['roles'] as List).map((e) => e.toString()).toList()
+                ? (cloudUser!['roles'] as List)
+                    .map((e) => e.toString())
+                    .toList()
                 : [(cloudUser?['role']?.toString() ?? 'inventoryStaff')];
 
             final Map<String, dynamic> userData = {
               'uid': targetUid,
               'email': cloudUser?['email']?.toString() ?? inputLower,
-              'username': cloudUser?['username']?.toString() ?? inputLower.split('@')[0],
+              'username': cloudUser?['username']?.toString() ??
+                  inputLower.split('@')[0],
               'fullName': cloudUser?['name']?.toString() ?? '',
               'roles': rolesList,
               'shopId': cloudShopId,
-              'branchId': cloudUser?['branch_id']?.toString() ?? cloudUser?['branchId']?.toString() ?? 'main',
-              'branchName': cloudUser?['branch_name']?.toString() ?? cloudUser?['branchName']?.toString() ?? 'Main Branch',
-              'permissions': cloudUser?['permissions'] ?? jsonEncode({for (var p in AppUser.allPermissions) p: true}),
+              'branchId': cloudUser?['branch_id']?.toString() ??
+                  cloudUser?['branchId']?.toString() ??
+                  'main',
+              'branchName': cloudUser?['branch_name']?.toString() ??
+                  cloudUser?['branchName']?.toString() ??
+                  'Main Branch',
+              'permissions': cloudUser?['permissions'] ??
+                  jsonEncode({for (var p in AppUser.allPermissions) p: true}),
               'passwordHash': hashedInput,
               'isActive': true,
               'cloudUserId': cloudUserId ?? targetUid,
@@ -355,19 +406,27 @@ class AuthService with ChangeNotifier {
             };
             await DatabaseService().saveUserRecord(userData);
 
-            final currency = await DatabaseService().getSetting('currency') ?? 'USD';
-            final Map<String, dynamic> userWithCurrency = <String, dynamic>{...userData, 'currency': currency};
-            final newUser = AppUser.fromMap(userWithCurrency, userData['uid'].toString());
+            final currency = await DatabaseService().resolveUserCurrency(
+            userData['uid']?.toString() ?? '',
+            stored: userData['currency']?.toString());
+            final Map<String, dynamic> userWithCurrency = <String, dynamic>{
+              ...userData,
+              'currency': currency
+            };
+            final newUser =
+                AppUser.fromMap(userWithCurrency, userData['uid'].toString());
 
             _user = newUser;
             _bindLiveUserUpdates();
             await DatabaseService().cacheUser(userWithCurrency);
 
             systemProvider?.resumeSync();
-            unawaited(BootstrapSyncService(connectionService: connection).runBootstrapSync());
+            unawaited(BootstrapSyncService(connectionService: connection)
+                .runBootstrapSync());
 
             _safeNotify();
-            debugPrint("[AUTH] ONLINE AUTH (retry): Login successful for $identifier");
+            debugPrint(
+                "[AUTH] ONLINE AUTH (retry): Login successful for $identifier");
             return;
           } catch (retryErr) {
             debugPrint('[AUTH] Retry after discovery failed: $retryErr');
@@ -375,8 +434,10 @@ class AuthService with ChangeNotifier {
         }
 
         // Network/timeout/unknown error — safe to fall back to local offline auth.
-        debugPrint('[AUTH] Online auth attempt failed (network/unknown): $e. Falling back to local Drift auth...');
-        debugPrint('[AUTH] Cloud auth error detail: ${e.toString().replaceAll('\n', ' ')}');
+        debugPrint(
+            '[AUTH] Online auth attempt failed (network/unknown): $e. Falling back to local Drift auth...');
+        debugPrint(
+            '[AUTH] Cloud auth error detail: ${e.toString().replaceAll('\n', ' ')}');
       }
     }
 
@@ -385,41 +446,50 @@ class AuthService with ChangeNotifier {
     try {
       debugPrint('[AUTH] Offline login attempt: identifier="$inputLower"');
       final localUsers = await DatabaseService().query('users',
-        where: 'username = ? OR email = ?',
-        whereArgs: [inputLower, inputLower]
-      );
+          where: 'username = ? OR email = ?',
+          whereArgs: [inputLower, inputLower]);
 
-      debugPrint('[AUTH] User lookup result: ${localUsers.length} user(s) found for "$inputLower"');
+      debugPrint(
+          '[AUTH] User lookup result: ${localUsers.length} user(s) found for "$inputLower"');
 
       if (localUsers.isEmpty) {
-        debugPrint('[AUTH] LOGIN FAIL: No matching user found for identifier="$inputLower"');
+        debugPrint(
+            '[AUTH] LOGIN FAIL: No matching user found for identifier="$inputLower"');
         throw Exception("Invalid username or password.");
       }
 
       final userData = localUsers.first;
-      debugPrint('[AUTH] Found user: uid=${userData['uid']}, username=${userData['username']}, email=${userData['email']}, isActive=${userData['isActive']}');
+      debugPrint(
+          '[AUTH] Found user: uid=${userData['uid']}, username=${userData['username']}, email=${userData['email']}, isActive=${userData['isActive']}');
 
       final storedHash = userData['passwordHash'] as String?;
       final hasPasswordHash = storedHash != null && storedHash.isNotEmpty;
       debugPrint('[AUTH] Password hash present: $hasPasswordHash');
 
       if (!hasPasswordHash) {
-        debugPrint('[AUTH] LOGIN FAIL: No password hash stored for user ${userData['username']}');
-        throw Exception("First login for staff account '${userData['username']}' requires an active internet connection to authenticate.");
+        debugPrint(
+            '[AUTH] LOGIN FAIL: No password hash stored for user ${userData['username']}');
+        throw Exception(
+            "First login for staff account '${userData['username']}' requires an active internet connection to authenticate.");
       }
 
       final hashMatch = storedHash == hashedInput;
       debugPrint('[AUTH] Password hash match: $hashMatch');
 
       if (hashMatch) {
-        final currency = await DatabaseService().getSetting('currency') ?? 'USD';
+        final currency = await DatabaseService().resolveUserCurrency(
+            userData['uid']?.toString() ?? '',
+            stored: userData['currency']?.toString());
         final userWithCurrency = {...userData, 'currency': currency};
 
-        final newUser = AppUser.fromMap(userWithCurrency, userData['uid'].toString());
+        final newUser =
+            AppUser.fromMap(userWithCurrency, userData['uid'].toString());
 
         if (!newUser.isActive) {
-          debugPrint('[AUTH] LOGIN FAIL: Account is disabled for user ${newUser.username}');
-          throw Exception("This account has been disabled by the administrator.");
+          debugPrint(
+              '[AUTH] LOGIN FAIL: Account is disabled for user ${newUser.username}');
+          throw Exception(
+              "This account has been disabled by the administrator.");
         }
 
         _user = newUser;
@@ -427,18 +497,22 @@ class AuthService with ChangeNotifier {
 
         await DatabaseService().cacheUser(userWithCurrency);
 
-        DatabaseService().recordAuditLog(
-          newUser.shopId,
-          newUser.username,
-          'LOGIN',
-          '${newUser.username} logged in from ${newUser.branchName ?? newUser.branchId}',
-          branchId: newUser.branchId,
-        ).catchError((_) {});
+        DatabaseService()
+            .recordAuditLog(
+              newUser.shopId,
+              newUser.username,
+              'LOGIN',
+              '${newUser.username} logged in from ${newUser.branchName ?? newUser.branchId}',
+              branchId: newUser.branchId,
+            )
+            .catchError((_) {});
 
         _safeNotify();
-        debugPrint('[AUTH] Login successful for identifier="$inputLower" (shopId=${newUser.shopId})');
+        debugPrint(
+            '[AUTH] Login successful for identifier="$inputLower" (shopId=${newUser.shopId})');
       } else {
-        debugPrint('[AUTH] LOGIN FAIL: Password mismatch for user ${userData['username']}');
+        debugPrint(
+            '[AUTH] LOGIN FAIL: Password mismatch for user ${userData['username']}');
         throw Exception("Invalid username or password.");
       }
     } catch (e) {
@@ -465,12 +539,13 @@ class AuthService with ChangeNotifier {
     final isOnline = await connection.checkBackendReachability();
 
     if (!isOnline) {
-      throw Exception("No internet connection available. Please check your network connection and try again.");
+      throw Exception(
+          "No internet connection available. Please check your network connection and try again.");
     }
 
     try {
       final deviceUuid = await DeviceIdService.getOrCreate();
-      
+
       // Attempt login or registration on backend
       Map<String, dynamic> cloudResp;
       try {
@@ -482,7 +557,8 @@ class AuthService with ChangeNotifier {
       } catch (loginErr) {
         // Fall back to registering business if account doesn't exist yet
         cloudResp = await authClient.registerBusiness(
-          businessName: currentUser.shopId.isNotEmpty ? currentUser.shopId : 'GM Shop',
+          businessName:
+              currentUser.shopId.isNotEmpty ? currentUser.shopId : 'GM Shop',
           email: email.trim().toLowerCase(),
           password: password.trim(),
           deviceUuid: deviceUuid,
@@ -490,7 +566,8 @@ class AuthService with ChangeNotifier {
       }
 
       final cloudUser = cloudResp['user'] as Map<String, dynamic>?;
-      final cloudUserId = cloudUser?['id']?.toString() ?? cloudResp['user_id']?.toString();
+      final cloudUserId =
+          cloudUser?['id']?.toString() ?? cloudResp['user_id']?.toString();
 
       // Update local Drift user table record
       final updatedUserData = {
@@ -507,7 +584,9 @@ class AuthService with ChangeNotifier {
       // Refresh current user session
       final refreshedUserMap = await DatabaseService().getCachedUser();
       if (refreshedUserMap != null) {
-        final currency = await DatabaseService().getSetting('currency') ?? 'USD';
+        final currency = await DatabaseService().resolveUserCurrency(
+            refreshedUserMap['uid']?.toString() ?? currentUser.id,
+            stored: refreshedUserMap['currency']?.toString());
         final userWithCurrency = {...refreshedUserMap, 'currency': currency};
         _user = AppUser.fromMap(userWithCurrency, currentUser.id);
         _bindLiveUserUpdates();
@@ -515,14 +594,16 @@ class AuthService with ChangeNotifier {
         _safeNotify();
       }
 
-      debugPrint("Account connected successfully: Local User ${currentUser.id} linked with Cloud ID $cloudUserId");
+      debugPrint(
+          "Account connected successfully: Local User ${currentUser.id} linked with Cloud ID $cloudUserId");
     } catch (e) {
       debugPrint("Failed to connect account to cloud: $e");
       rethrow;
     }
   }
 
-  String parseHttpErrorDetailForTesting(String rawMsg) => _parseHttpErrorDetail(rawMsg);
+  String parseHttpErrorDetailForTesting(String rawMsg) =>
+      _parseHttpErrorDetail(rawMsg);
 
   String _parseHttpErrorDetail(String rawMsg) {
     if (rawMsg.isEmpty) return "An unexpected error occurred.";
@@ -539,24 +620,29 @@ class AuthService with ChangeNotifier {
               final loc = firstErr['loc'] as List?;
               final msg = firstErr['msg']?.toString() ?? '';
               final type = firstErr['type']?.toString() ?? '';
-              final field = loc != null && loc.isNotEmpty ? loc.last.toString() : '';
+              final field =
+                  loc != null && loc.isNotEmpty ? loc.last.toString() : '';
 
-              if (field == 'business_name' && (type == 'string_too_short' || msg.contains('at least 2'))) {
+              if (field == 'business_name' &&
+                  (type == 'string_too_short' || msg.contains('at least 2'))) {
                 return 'Business name must be at least 2 characters.';
               }
-              if (field == 'password' && (type == 'string_too_short' || msg.contains('at least 8'))) {
+              if (field == 'password' &&
+                  (type == 'string_too_short' || msg.contains('at least 8'))) {
                 return 'Password must be at least 8 characters.';
               }
               if (field == 'email') {
                 return 'Please enter a valid email address.';
               }
-              if (field == 'username' && (type == 'string_too_short' || msg.contains('at least 3'))) {
+              if (field == 'username' &&
+                  (type == 'string_too_short' || msg.contains('at least 3'))) {
                 return 'Username must be at least 3 characters.';
               }
               if (msg.isNotEmpty) {
                 if (field.isNotEmpty) {
                   final fieldTitle = field.replaceAll('_', ' ');
-                  final fieldCapitalized = fieldTitle[0].toUpperCase() + fieldTitle.substring(1);
+                  final fieldCapitalized =
+                      fieldTitle[0].toUpperCase() + fieldTitle.substring(1);
                   return '$fieldCapitalized: $msg';
                 }
                 return msg;
@@ -592,6 +678,45 @@ class AuthService with ChangeNotifier {
     return 400;
   }
 
+  ApiAuthClient _publicAuthClient() => ApiAuthClient(
+        baseUrl: ConnectionService().baseUrl,
+        identityService: IdentityService(DatabaseService()),
+      );
+
+  /// Sends (or resends) the signup email verification code.
+  ///
+  /// Requires the backend: email verification cannot be queued offline.
+  Future<Map<String, dynamic>> requestEmailVerificationCode(
+      String email) async {
+    final cleanEmail = email.trim().toLowerCase();
+    if (!await ConnectionService().hasInternet()) {
+      throw Exception(
+          'Internet connection is required to verify your email. Reconnect and try again.');
+    }
+    try {
+      return await _publicAuthClient().sendVerificationOtp(cleanEmail);
+    } on HttpException catch (e) {
+      throw Exception(_parseHttpErrorDetail(e.message));
+    }
+  }
+
+  /// Verifies the 6-digit code and returns the backend payload, which contains
+  /// the short-lived `verification_token` passed to [signUp].
+  Future<Map<String, dynamic>> verifyEmailVerificationCode(
+      String email, String code) async {
+    final cleanEmail = email.trim().toLowerCase();
+    if (!await ConnectionService().hasInternet()) {
+      throw Exception(
+          'Internet connection is required to verify your email. Reconnect and try again.');
+    }
+    try {
+      return await _publicAuthClient()
+          .verifyEmailOtp(cleanEmail, code.trim());
+    } on HttpException catch (e) {
+      throw Exception(_parseHttpErrorDetail(e.message));
+    }
+  }
+
   Future<void> signUp(
     String email,
     String password,
@@ -600,6 +725,7 @@ class AuthService with ChangeNotifier {
     String shopName, {
     String? currency,
     String? country,
+    String? emailVerificationToken,
   }) async {
     final opId = const Uuid().v4();
     final usernameKey = username.toLowerCase().trim();
@@ -607,7 +733,8 @@ class AuthService with ChangeNotifier {
     final passwordTrimmed = password.trim();
     final shopNameTrimmed = shopName.trim();
 
-    debugPrint('[AUTH] signUp started: username=$usernameKey email=$emailLower shopName=$shopNameTrimmed');
+    debugPrint(
+        '[AUTH] signUp started: username=$usernameKey email=$emailLower shopName=$shopNameTrimmed');
 
     // 0. Pre-validate business name locally before any cloud/DB calls
     final isBizNameValid = shopNameTrimmed.length >= 2;
@@ -617,8 +744,10 @@ class AuthService with ChangeNotifier {
     debugPrint('business_name_valid=$isBizNameValid');
 
     if (!isBizNameValid) {
-      debugPrint('[REG ERROR] status=422 type=string_too_short field=business_name message=String should have at least 2 characters');
-      debugPrint('[REG TRACE] operation_id=$opId stage=REGISTRATION_FAILED error_type=REGISTRATION_VALIDATION_ERROR error_code=string_too_short error_message=Business name must be at least 2 characters. business_created=false user_created=false session_created=false local_persisted=false');
+      debugPrint(
+          '[REG ERROR] status=422 type=string_too_short field=business_name message=String should have at least 2 characters');
+      debugPrint(
+          '[REG TRACE] operation_id=$opId stage=REGISTRATION_FAILED error_type=REGISTRATION_VALIDATION_ERROR error_code=string_too_short error_message=Business name must be at least 2 characters. business_created=false user_created=false session_created=false local_persisted=false');
       throw Exception("Business name must be at least 2 characters.");
     }
 
@@ -632,8 +761,10 @@ class AuthService with ChangeNotifier {
     );
     if (localConflicts.isNotEmpty) {
       final clashUsername =
-          localConflicts.first['username']?.toString().trim().toLowerCase() ?? '';
-      debugPrint('[REG TRACE] operation_id=$opId stage=REGISTRATION_CONFLICT reason=local_duplicate');
+          localConflicts.first['username']?.toString().trim().toLowerCase() ??
+              '';
+      debugPrint(
+          '[REG TRACE] operation_id=$opId stage=REGISTRATION_CONFLICT reason=local_duplicate');
       throw Exception(clashUsername == usernameKey
           ? "Username \"$usernameKey\" is already taken. Please choose another."
           : "An account with this email address already exists. Please log in instead.");
@@ -657,22 +788,31 @@ class AuthService with ChangeNotifier {
       try {
         checkResp = await client.checkEmail(emailLower);
       } catch (checkErr) {
-        debugPrint('[REG TRACE] operation_id=$opId stage=LOOKUP_FAILED lookup_status=error error_message=$checkErr');
-        throw Exception("Failed to connect to authentication server: $checkErr");
+        debugPrint(
+            '[REG TRACE] operation_id=$opId stage=LOOKUP_FAILED lookup_status=error error_message=$checkErr');
+        throw Exception(
+            "Failed to connect to authentication server: $checkErr");
       }
 
       final bool accountFound = checkResp['exists'] == true;
-      debugPrint('[AUTH TRACE] lookup_status=200 lookup_response=${checkResp.toString()} account_found=$accountFound');
-      debugPrint('[REG TRACE] operation_id=$opId stage=LOOKUP_COMPLETED lookup_status=200 account_found=$accountFound');
+      debugPrint(
+          '[AUTH TRACE] lookup_status=200 lookup_response=${checkResp.toString()} account_found=$accountFound');
+      debugPrint(
+          '[REG TRACE] operation_id=$opId stage=LOOKUP_COMPLETED lookup_status=200 account_found=$accountFound');
 
       if (accountFound) {
-        debugPrint('[AUTH TRACE] registration_decision=CONFLICT reason=email_already_exists_on_backend');
-        debugPrint('[REG TRACE] operation_id=$opId stage=REGISTRATION_CONFLICT error_type=REGISTRATION_VALIDATION_ERROR error_message=An account with this email address already exists.');
-        throw Exception("An account with this email address already exists. Please log in instead.");
+        debugPrint(
+            '[AUTH TRACE] registration_decision=CONFLICT reason=email_already_exists_on_backend');
+        debugPrint(
+            '[REG TRACE] operation_id=$opId stage=REGISTRATION_CONFLICT error_type=REGISTRATION_VALIDATION_ERROR error_message=An account with this email address already exists.');
+        throw Exception(
+            "An account with this email address already exists. Please log in instead.");
       }
 
-      debugPrint('[AUTH TRACE] registration_decision=REGISTER_NEW_BUSINESS reason=account_not_found');
-      debugPrint('[REG TRACE] operation_id=$opId stage=ACCOUNT_NOT_FOUND registration_decision=REGISTER_NEW_BUSINESS');
+      debugPrint(
+          '[AUTH TRACE] registration_decision=REGISTER_NEW_BUSINESS reason=account_not_found');
+      debugPrint(
+          '[REG TRACE] operation_id=$opId stage=ACCOUNT_NOT_FOUND registration_decision=REGISTER_NEW_BUSINESS');
       debugPrint('[REG TRACE] operation_id=$opId stage=REGISTRATION_STARTED');
 
       // 2. Perform synchronous cloud business registration
@@ -688,18 +828,23 @@ class AuthService with ChangeNotifier {
           userId: effectiveUid,
           username: usernameKey,
           fullName: fullName.trim(),
+          emailVerificationToken: emailVerificationToken,
         );
         debugPrint('[AUTH TRACE] Cloud registration succeeded: $regResult');
-        debugPrint('[REG TRACE] operation_id=$opId stage=BUSINESS_INSERT_COMMITTED registration_http_status=200 business_created=true user_created=true');
+        debugPrint(
+            '[REG TRACE] operation_id=$opId stage=BUSINESS_INSERT_COMMITTED registration_http_status=200 business_created=true user_created=true');
       } on HttpException catch (regHttpErr) {
         final parsedMsg = _parseHttpErrorDetail(regHttpErr.message);
         final statusCode = _extractStatusCode(regHttpErr.message);
-        debugPrint('[REG ERROR] status=$statusCode message=$parsedMsg raw=${regHttpErr.message}');
-        debugPrint('[REG TRACE] operation_id=$opId stage=REGISTRATION_FAILED registration_http_status=$statusCode error_type=REGISTRATION_VALIDATION_ERROR error_message=$parsedMsg business_created=false user_created=false session_created=false local_persisted=false');
+        debugPrint(
+            '[REG ERROR] status=$statusCode message=$parsedMsg raw=${regHttpErr.message}');
+        debugPrint(
+            '[REG TRACE] operation_id=$opId stage=REGISTRATION_FAILED registration_http_status=$statusCode error_type=REGISTRATION_VALIDATION_ERROR error_message=$parsedMsg business_created=false user_created=false session_created=false local_persisted=false');
         throw Exception(parsedMsg);
       } catch (regErr) {
         debugPrint('[REG ERROR] status=500 message=$regErr');
-        debugPrint('[REG TRACE] operation_id=$opId stage=REGISTRATION_FAILED error_type=SERVER_ERROR error_message=$regErr business_created=false user_created=false session_created=false local_persisted=false');
+        debugPrint(
+            '[REG TRACE] operation_id=$opId stage=REGISTRATION_FAILED error_type=SERVER_ERROR error_message=$regErr business_created=false user_created=false session_created=false local_persisted=false');
         throw Exception("Registration failed: $regErr");
       }
 
@@ -711,14 +856,21 @@ class AuthService with ChangeNotifier {
           password: passwordTrimmed,
           deviceUuid: deviceUuid,
         );
-        debugPrint('[REG TRACE] operation_id=$opId stage=SESSION_CREATED session_created=true');
+        debugPrint(
+            '[REG TRACE] operation_id=$opId stage=SESSION_CREATED session_created=true');
       } catch (loginErr) {
-        debugPrint('[REG ERROR] status=500 message=login_after_registration_failed ($loginErr)');
-        throw Exception("Registration completed, but cloud session creation failed: $loginErr");
+        debugPrint(
+            '[REG ERROR] status=500 message=login_after_registration_failed ($loginErr)');
+        throw Exception(
+            "Registration completed, but cloud session creation failed: $loginErr");
       }
 
-      final cloudUserId = (cloudResp['user'] as Map?)?['id']?.toString() ?? regResult['user_id']?.toString() ?? effectiveUid;
-      final cloudBizId = (cloudResp['business'] as Map?)?['id']?.toString() ?? regResult['business_id']?.toString() ?? effectiveShopId;
+      final cloudUserId = (cloudResp['user'] as Map?)?['id']?.toString() ??
+          regResult['user_id']?.toString() ??
+          effectiveUid;
+      final cloudBizId = (cloudResp['business'] as Map?)?['id']?.toString() ??
+          regResult['business_id']?.toString() ??
+          effectiveShopId;
 
       effectiveUid = cloudUserId;
       effectiveShopId = cloudBizId;
@@ -740,18 +892,21 @@ class AuthService with ChangeNotifier {
       'branchName': 'Main Branch',
       'currency': currency ?? 'USD',
       'country': country,
-      'permissions': jsonEncode({for (var p in AppUser.allPermissions) p: true}),
+      'permissions':
+          jsonEncode({for (var p in AppUser.allPermissions) p: true}),
       'passwordHash': _hashPassword(passwordTrimmed),
       'isActive': true,
       'cloudUserId': effectiveUid,
       'syncEnabled': isOnline,
-      'lastOnlineLogin': isOnline ? DateTime.now().toUtc().toIso8601String() : null,
+      'lastOnlineLogin':
+          isOnline ? DateTime.now().toUtc().toIso8601String() : null,
     };
 
     await DatabaseService().saveUserRecord(userData);
     await DatabaseService().saveSetting('shopName', shopNameTrimmed);
     await DatabaseService().saveSetting('active_shop_id', effectiveShopId);
-    await DatabaseService().saveSetting('identity_business_id', effectiveShopId);
+    await DatabaseService()
+        .saveSetting('identity_business_id', effectiveShopId);
     await DatabaseService().saveSetting('cloud_business_id', effectiveShopId);
     if (currency != null) {
       await DatabaseService().saveSetting('currency', currency);
@@ -764,7 +919,8 @@ class AuthService with ChangeNotifier {
     systemProvider?.resumeSync();
     _safeNotify();
 
-    debugPrint('[REG TRACE] operation_id=$opId stage=REGISTRATION_COMPLETED business_created=true user_created=true session_created=true local_persisted=true final_auth_state=authenticated');
+    debugPrint(
+        '[REG TRACE] operation_id=$opId stage=REGISTRATION_COMPLETED business_created=true user_created=true session_created=true local_persisted=true final_auth_state=authenticated');
   }
 
   Future<void> createStaffAccount({
@@ -840,7 +996,6 @@ class AuthService with ChangeNotifier {
     }
   }
 
-
   Future<void> signOut() async {
     // --- idempotency guard: only one logout at a time ---
     if (_isLoggingOut) {
@@ -908,9 +1063,12 @@ class AuthService with ChangeNotifier {
   static String? validatePasswordRequirements(String password) {
     final p = password.trim();
     if (p.length < 8) return 'Password must be at least 8 characters long.';
-    if (!RegExp(r'[A-Z]').hasMatch(p)) return 'Password must contain at least 1 uppercase letter.';
-    if (!RegExp(r'[0-9]').hasMatch(p)) return 'Password must contain at least 1 digit.';
-    if (!RegExp(r'[!@#$%^&*(),.?":{}|<>]').hasMatch(p)) return 'Password must contain at least 1 special character.';
+    if (!RegExp(r'[A-Z]').hasMatch(p))
+      return 'Password must contain at least 1 uppercase letter.';
+    if (!RegExp(r'[0-9]').hasMatch(p))
+      return 'Password must contain at least 1 digit.';
+    if (!RegExp(r'[!@#$%^&*(),.?":{}|<>]').hasMatch(p))
+      return 'Password must contain at least 1 special character.';
     return null;
   }
 
@@ -931,16 +1089,22 @@ class AuthService with ChangeNotifier {
     final newTrimmed = newPassword.trim();
     final confirmTrimmed = confirmPassword.trim();
 
-    if (currentTrimmed.isEmpty || newTrimmed.isEmpty || confirmTrimmed.isEmpty) {
+    if (currentTrimmed.isEmpty ||
+        newTrimmed.isEmpty ||
+        confirmTrimmed.isEmpty) {
       throw Exception("All password fields are required.");
     }
 
-    final userRows = await DatabaseService().query('users', where: 'uid = ?', whereArgs: [currentUser.id]);
+    final userRows = await DatabaseService()
+        .query('users', where: 'uid = ?', whereArgs: [currentUser.id]);
     if (userRows.isEmpty) throw Exception("User record not found.");
 
     final storedHash = userRows.first['passwordHash']?.toString();
-    if (storedHash != null && storedHash.isNotEmpty && !storedHash.startsWith(RegExp(r'^\$2[aby]\$'))) {
-      if (storedHash.toLowerCase() != _hashPassword(currentTrimmed).toLowerCase()) {
+    if (storedHash != null &&
+        storedHash.isNotEmpty &&
+        !storedHash.startsWith(RegExp(r'^\$2[aby]\$'))) {
+      if (storedHash.toLowerCase() !=
+          _hashPassword(currentTrimmed).toLowerCase()) {
         debugPrint('[PASSWORD CHANGE TRACE]');
         debugPrint('stage=client_result_mapping');
         debugPrint('result=current_password_incorrect');
@@ -965,18 +1129,21 @@ class AuthService with ChangeNotifier {
     if (isOnline) {
       debugPrint('[SYNC MODE] ONLINE');
       debugPrint('[CLOUD FIRST] operation=change_password');
-      final baseUrl = (await DatabaseService().getSetting('api_base_url')) ?? connection.baseUrl;
+      final baseUrl = (await DatabaseService().getSetting('api_base_url')) ??
+          connection.baseUrl;
       final identity = IdentityService(DatabaseService());
       final client = ApiAuthClient(baseUrl: baseUrl, identityService: identity);
 
       try {
-        await client.changePassword(oldPassword: currentTrimmed, newPassword: newTrimmed);
+        await client.changePassword(
+            oldPassword: currentTrimmed, newPassword: newTrimmed);
         await DatabaseService().deleteSetting('pending_pwd_change');
         await DatabaseService().deleteSetting('pending_pwd_plain');
         debugPrint('[PASSWORD CHANGE TRACE]');
         debugPrint('stage=backend_response');
         debugPrint('status=200_SUCCESS');
-        debugPrint('[ACCOUNT SYNC] Cloud password change: success for target_user_id=${currentUser.id}');
+        debugPrint(
+            '[ACCOUNT SYNC] Cloud password change: success for target_user_id=${currentUser.id}');
       } on HttpException catch (e) {
         debugPrint('[PASSWORD CHANGE TRACE]');
         debugPrint('stage=backend_response');
@@ -988,22 +1155,26 @@ class AuthService with ChangeNotifier {
           throw Exception("Current password is incorrect.");
         }
         await DatabaseService().saveSetting('pending_pwd_change', 'true');
-        await DatabaseService().saveSetting('pending_pwd_plain', '$currentTrimmed\x00$newTrimmed');
+        await DatabaseService()
+            .saveSetting('pending_pwd_plain', '$currentTrimmed\x00$newTrimmed');
         debugPrint('[CLOUD FIRST] backend result=failure ($e)');
       } catch (e) {
         await DatabaseService().saveSetting('pending_pwd_change', 'true');
-        await DatabaseService().saveSetting('pending_pwd_plain', '$currentTrimmed\x00$newTrimmed');
+        await DatabaseService()
+            .saveSetting('pending_pwd_plain', '$currentTrimmed\x00$newTrimmed');
         debugPrint('[CLOUD FIRST] backend result=failure ($e)');
       }
     } else {
       debugPrint('[SYNC MODE] OFFLINE');
       await DatabaseService().saveSetting('pending_pwd_change', 'true');
-      await DatabaseService().saveSetting('pending_pwd_plain', '$currentTrimmed\x00$newTrimmed');
+      await DatabaseService()
+          .saveSetting('pending_pwd_plain', '$currentTrimmed\x00$newTrimmed');
     }
 
     // 2. Update local Drift hash ONLY AFTER cloud call completes (isFromSync: true avoids duplicate outbox event)
     final newHash = _hashPassword(newTrimmed);
-    await DatabaseService().updateUserPassword(currentUser.id, newHash, isFromSync: true);
+    await DatabaseService()
+        .updateUserPassword(currentUser.id, newHash, isFromSync: true);
     debugPrint('[PASSWORD CHANGE TRACE]');
     debugPrint('stage=password_update');
     debugPrint('success=true');
@@ -1028,10 +1199,11 @@ class AuthService with ChangeNotifier {
     await signOut();
   }
 
-
   /// Forced security logout triggered by server 401 rejection, token revocation, remote password change, or account deletion.
-  Future<void> handleForcedSecurityLogout({String reason = 'session_invalidated'}) async {
-    final activeShopId = _user?.shopId ?? await DatabaseService().getCachedShopId();
+  Future<void> handleForcedSecurityLogout(
+      {String reason = 'session_invalidated'}) async {
+    final activeShopId =
+        _user?.shopId ?? await DatabaseService().getCachedShopId();
     debugPrint('[SHOP SESSION DEBUG]');
     debugPrint('businessId=$activeShopId');
     debugPrint('[SHOP SESSION DEBUG]');
@@ -1040,8 +1212,10 @@ class AuthService with ChangeNotifier {
     debugPrint('operation=$reason');
     debugPrint('[SECURITY] Session validation failed. Reason: $reason');
 
-    debugPrint('[SECURITY LOGOUT] Wiping local shop & account data for ${activeShopId ?? "all"} (reason=$reason)');
-    await DatabaseService().deleteShopAndAccount(activeShopId ?? '', isFromSync: true);
+    debugPrint(
+        '[SECURITY LOGOUT] Wiping local shop & account data for ${activeShopId ?? "all"} (reason=$reason)');
+    await DatabaseService()
+        .deleteShopAndAccount(activeShopId ?? '', isFromSync: true);
     await IdentityService(DatabaseService()).clearIdentity();
 
     debugPrint('[SESSION] session revoked=true');
@@ -1050,8 +1224,6 @@ class AuthService with ChangeNotifier {
     debugPrint('[AUTH] Returned to login');
     await signOut();
   }
-
-
 
   /// Resets another user's password (requires Manage Users permission).
   Future<void> adminResetUserPassword({
@@ -1062,7 +1234,8 @@ class AuthService with ChangeNotifier {
   }) async {
     final adminUser = _user;
     if (adminUser == null || !adminUser.hasPermission(AppUser.pManageUsers)) {
-      throw Exception("Permission denied: You do not have permission to reset user passwords.");
+      throw Exception(
+          "Permission denied: You do not have permission to reset user passwords.");
     }
 
     final newTrimmed = newPassword.trim();
@@ -1094,7 +1267,8 @@ class AuthService with ChangeNotifier {
 
   // --- STUBS FOR TRANSITION ---
   Future<void> resetPassword(String email) async {
-    throw Exception("Password reset is not available in standalone offline mode. Please contact your system administrator.");
+    throw Exception(
+        "Password reset is not available in standalone offline mode. Please contact your system administrator.");
   }
 
   /// Signs in with Google using the system browser (OAuth 2.0 + PKCE with a
@@ -1218,8 +1392,8 @@ class AuthService with ChangeNotifier {
     _needsGoogleSetup = cloudResp['onboarding_completed'] == false ||
         cloudResp['is_new_account'] == true ||
         googleBusinessName.isEmpty;
-    await DatabaseService()
-        .saveSetting('needs_google_setup', _needsGoogleSetup ? 'true' : 'false');
+    await DatabaseService().saveSetting(
+        'needs_google_setup', _needsGoogleSetup ? 'true' : 'false');
 
     final cloudUser = cloudResp['user'] as Map<String, dynamic>?;
     final cloudUserId = cloudUser?['id']?.toString();
@@ -1244,10 +1418,8 @@ class AuthService with ChangeNotifier {
     final Map<String, dynamic> userData = {
       'uid': targetUid,
       'email': cloudUser?['email']?.toString() ?? email,
-      'username':
-          cloudUser?['username']?.toString() ?? email.split('@')[0],
-      'fullName':
-          cloudUser?['name']?.toString() ?? displayName ?? '',
+      'username': cloudUser?['username']?.toString() ?? email.split('@')[0],
+      'fullName': cloudUser?['name']?.toString() ?? displayName ?? '',
       'roles': rolesList,
       'shopId': cloudShopId,
       'branchId': cloudUser?['branch_id']?.toString() ??
@@ -1266,7 +1438,9 @@ class AuthService with ChangeNotifier {
     };
     await DatabaseService().saveUserRecord(userData);
 
-    final currency = await DatabaseService().getSetting('currency') ?? 'USD';
+    final currency = await DatabaseService().resolveUserCurrency(
+            userData['uid']?.toString() ?? '',
+            stored: userData['currency']?.toString());
     final Map<String, dynamic> userWithCurrency = <String, dynamic>{
       ...userData,
       'currency': currency,
@@ -1293,7 +1467,8 @@ class AuthService with ChangeNotifier {
   }) async {
     final user = _user;
     if (user == null) {
-      throw Exception('Your session expired. Please sign in with Google again.');
+      throw Exception(
+          'Your session expired. Please sign in with Google again.');
     }
 
     final shopNameTrimmed = shopName.trim();
@@ -1374,7 +1549,8 @@ class AuthService with ChangeNotifier {
   Future<ApiAuthClient> _onlineSecurityClient() async {
     final connection = ConnectionService();
     if (!await connection.checkBackendReachability(force: true)) {
-      throw Exception('This needs an internet connection. Check your connection and try again.');
+      throw Exception(
+          'This needs an internet connection. Check your connection and try again.');
     }
     AppConfig.setApiBaseUrl(connection.baseUrl);
     return _securityClient(connection.baseUrl);
@@ -1386,9 +1562,8 @@ class AuthService with ChangeNotifier {
     if (user == null) return <String, dynamic>{};
     final rows = await DatabaseService()
         .query('users', where: 'uid = ?', whereArgs: [user.id]);
-    final localHash = rows.isNotEmpty
-        ? (rows.first['passwordHash'] as String? ?? '')
-        : '';
+    final localHash =
+        rows.isNotEmpty ? (rows.first['passwordHash'] as String? ?? '') : '';
     return {
       'username': user.username,
       'password_configured': localHash.isNotEmpty,
@@ -1431,7 +1606,8 @@ class AuthService with ChangeNotifier {
   /// Does not sign in or change the current session.
   Future<String> freshGoogleIdToken() async {
     if (kIsWeb) {
-      throw Exception('Google verification is not available in the browser build.');
+      throw Exception(
+          'Google verification is not available in the browser build.');
     }
     if (Platform.isAndroid) {
       final serverClientId = _googleEnv([
@@ -1467,8 +1643,8 @@ class AuthService with ChangeNotifier {
     if (clientId == null) throw Exception('Google sign-in is not configured.');
     final clientSecret =
         _googleEnv(['GOOGLE_CLIENT_SECRET', 'GOOGLE_DESKTOP_CLIENT_SECRET']);
-    final result =
-        await GoogleOAuthFlow.signIn(clientId: clientId, clientSecret: clientSecret);
+    final result = await GoogleOAuthFlow.signIn(
+        clientId: clientId, clientSecret: clientSecret);
     return result.idToken;
   }
 
@@ -1492,7 +1668,8 @@ class AuthService with ChangeNotifier {
   /// Changes the signed-in user's username (must be unique among active users).
   Future<void> updateUsername(String username) async {
     final user = _user;
-    if (user == null) throw Exception('Your session expired. Please sign in again.');
+    if (user == null)
+      throw Exception('Your session expired. Please sign in again.');
     final client = await _onlineSecurityClient();
     try {
       await client.updateUsername(username.trim().toLowerCase());
@@ -1582,7 +1759,8 @@ class AuthService with ChangeNotifier {
   }) async {
     final client = await _onlineSecurityClient();
     try {
-      return await client.confirmRecovery(token: code.trim(), newPassword: newPassword);
+      return await client.confirmRecovery(
+          token: code.trim(), newPassword: newPassword);
     } catch (e) {
       throw Exception(_googleServerMessage(e));
     }
@@ -1594,7 +1772,8 @@ class AuthService with ChangeNotifier {
     required String password,
   }) async {
     final user = _user;
-    if (user == null) throw Exception('Your session expired. Please sign in again.');
+    if (user == null)
+      throw Exception('Your session expired. Please sign in again.');
     final client = await _onlineSecurityClient();
     try {
       await client.setSecurityPassword(username: username, password: password);
@@ -1718,7 +1897,7 @@ class AuthService with ChangeNotifier {
     _safeNotify();
   }
 
-  bool isValidEmail(String email) {
-    return RegExp(r'^[\w-\.]+@([\w-]+\.)+[\w-]{2,4}$').hasMatch(email);
-  }
+  /// Structural email validation shared with the backend rules; see
+  /// `core/utils/email_validator.dart` for the accepted format.
+  bool isValidEmail(String email) => isValidEmailAddress(email);
 }

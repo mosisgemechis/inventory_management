@@ -60,6 +60,9 @@ class BackendUser(Base):
     branch_id = Column(String(64), nullable=True, default="main")
     permissions = Column(Text, nullable=True)
     is_active = Column(Boolean, default=True, nullable=False)
+    # Set by the signup OTP flow; existing accounts are grandfathered as verified
+    # by the startup migration.
+    is_email_verified = Column(Boolean, default=False, nullable=False)
     security_revision = Column(Integer, default=1, nullable=False)
     password_changed_at = Column(DateTime, nullable=True)
     created_at = Column(DateTime, default=_now, nullable=False)

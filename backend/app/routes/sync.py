@@ -547,6 +547,8 @@ def _parse_dt(value):
 
 
 def _subscription_json(sub: SubscriptionModel) -> dict:
+    from app.services import entitlements
+
     return {
         "shopId": sub.business_id,
         "plan": sub.plan,
@@ -564,6 +566,8 @@ def _subscription_json(sub: SubscriptionModel) -> dict:
             else None
         ),
         "pendingPrice": sub.pending_price,
+        "isActive": entitlements.subscription_is_active(sub),
+        "entitlements": entitlements.entitlements_for(sub),
         "updatedAt": sub.updated_at.isoformat() if sub.updated_at else None,
     }
 
@@ -588,9 +592,15 @@ def upsert_business_subscription(
     db: Session = Depends(get_db),
     auth_business_id: Optional[str] = Depends(get_auth_business_id),
 ):
-    """Store the subscription pushed by a device (last-expiry-wins).
+    """Store the subscription pushed by a device.
 
     The business id always comes from the token, never from the body.
+
+    Default behaviour is last-expiry-wins, which protects a longer paid term
+    from being overwritten by a stale device. A device that is applying an
+    explicit plan change (upgrade, downgrade or cancellation) sends
+    ``replace: true`` so the change is stored even when the new term ends
+    earlier. The record stays authoritative for every other device.
     """
     if not auth_business_id:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Authentication required.")
@@ -632,15 +642,14 @@ def upsert_business_subscription(
                 detail="pendingEffectiveDate is required with pendingPlan.",
             )
 
+    replace = bool(payload.get("replace") or payload.get("force"))
+
     existing = db.query(SubscriptionModel).filter(SubscriptionModel.business_id == auth_business_id).first()
-    existing_expiry = existing.expiry_date if existing else None
-    if existing_expiry is not None:
-        if existing_expiry.tzinfo is None:
-            existing_expiry = existing_expiry.replace(tzinfo=timezone.utc)
-        if expiry.tzinfo is None:
-            expiry = expiry.replace(tzinfo=timezone.utc)
-        if existing_expiry >= expiry:
-            return {"subscription": _subscription_json(existing), "applied": False}
+    if existing is not None and not replace:
+        # Once a record exists only an explicit device change may replace it.
+        # A routine push (a stale or locally modified cache with a later expiry)
+        # must never win: the subscriptions table is authoritative.
+        return {"subscription": _subscription_json(existing), "applied": False}
 
     sub = existing or SubscriptionModel(business_id=auth_business_id)
     sub.plan = plan
@@ -674,9 +683,18 @@ def upsert_business_subscription(
     sub.updated_at = datetime.now(timezone.utc)
     if existing is None:
         db.add(sub)
+
+    # Keep the denormalised plan on the business row in step so login/register
+    # responses (BusinessInfo.subscription_plan) match the authoritative record.
+    from app.models.identity import Business
+
+    biz = db.query(Business).filter(Business.id == auth_business_id).first()
+    if biz is not None:
+        biz.subscription_plan = plan
+
     db.commit()
     db.refresh(sub)
-    return {"subscription": _subscription_json(sub), "applied": True}
+    return {"subscription": _subscription_json(sub), "applied": True, "replaced": replace}
 
 
 @router.post("/subscription/cancel", status_code=status.HTTP_200_OK)
@@ -684,11 +702,19 @@ def cancel_business_subscription(
     db: Session = Depends(get_db),
     auth_business_id: Optional[str] = Depends(get_auth_business_id),
 ):
-    """Remove the stored subscription so every device drops back to a trial."""
+    """Remove the stored subscription so every device drops back to a trial.
+
+    Devices pick the change up on their next ``GET /sync/subscription`` pull.
+    """
     if not auth_business_id:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Authentication required.")
     sub = db.query(SubscriptionModel).filter(SubscriptionModel.business_id == auth_business_id).first()
     if sub:
         db.delete(sub)
-        db.commit()
-    return {"cancelled": True}
+    from app.models.identity import Business
+
+    biz = db.query(Business).filter(Business.id == auth_business_id).first()
+    if biz is not None:
+        biz.subscription_plan = "free"
+    db.commit()
+    return {"cancelled": True, "subscription": None}

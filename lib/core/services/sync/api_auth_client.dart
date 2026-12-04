@@ -90,9 +90,19 @@ class ApiAuthClient {
   Future<Map<String, dynamic>> getSubscriptionRemote() =>
       _get('/sync/subscription', withAuth: true);
 
+  /// Stores a plan change made on this device. [replace] marks an explicit
+  /// upgrade/downgrade/cancellation, which is applied even when the new term
+  /// ends earlier than the stored one. Routine sync never sends it, so a stale
+  /// or modified local cache cannot overwrite the authoritative record.
   Future<Map<String, dynamic>> saveSubscriptionRemote(
-          Map<String, dynamic> data) =>
-      _post('/sync/subscription', data, withAuth: true);
+    Map<String, dynamic> data, {
+    bool replace = false,
+  }) =>
+      _post(
+        '/sync/subscription',
+        {...data, if (replace) 'replace': true},
+        withAuth: true,
+      );
 
   Future<Map<String, dynamic>> cancelSubscriptionRemote() =>
       _post('/sync/subscription/cancel', const {}, withAuth: true);
@@ -191,6 +201,14 @@ class ApiAuthClient {
     return decoded is Map<String, dynamic> ? decoded : {'exists': false};
   }
 
+  /// Sends (or resends) the signup email verification code.
+  Future<Map<String, dynamic>> sendVerificationOtp(String email) =>
+      _post('/auth/send-verification-otp', {'email': email});
+
+  /// Verifies a signup code and returns a short-lived verification token.
+  Future<Map<String, dynamic>> verifyEmailOtp(String email, String code) =>
+      _post('/auth/verify-email-otp', {'email': email, 'code': code});
+
   /// Register a new business. Returns the identity IDs to persist locally.
   Future<Map<String, dynamic>> registerBusiness({
     required String businessName,
@@ -204,6 +222,7 @@ class ApiAuthClient {
     String? userId,
     String? username,
     String? fullName,
+    String? emailVerificationToken,
   }) async {
     return _post('/auth/register', {
       'business_name': businessName,
@@ -217,6 +236,8 @@ class ApiAuthClient {
       if (userId != null) 'user_id': userId,
       if (username != null) 'username': username,
       if (fullName != null) 'full_name': fullName,
+      if (emailVerificationToken != null && emailVerificationToken.isNotEmpty)
+        'email_verification_token': emailVerificationToken,
     });
   }
 
@@ -323,8 +344,18 @@ class ApiAuthClient {
         'device_uuid': deviceUuid,
       });
       final newToken = resp['access_token'] as String?;
+      // The backend rotates refresh tokens on every successful refresh and
+      // revokes the presented one. Discarding the new token made the *next*
+      // silent refresh fail with 401, which previously forced a security logout
+      // (and wiped local data) after any long backend outage.
+      final rotatedRefresh = resp['refresh_token'] as String?;
       if (newToken != null && newToken.isNotEmpty) {
-        await _identity.updateTokens(accessToken: newToken, refreshToken: null);
+        await _identity.updateTokens(
+          accessToken: newToken,
+          refreshToken: (rotatedRefresh != null && rotatedRefresh.isNotEmpty)
+              ? rotatedRefresh
+              : null,
+        );
       }
       return newToken;
     } on HttpException catch (e) {

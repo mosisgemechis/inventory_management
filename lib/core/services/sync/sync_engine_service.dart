@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 
 import 'package:drift/drift.dart';
 import 'package:flutter/foundation.dart';
@@ -16,6 +17,7 @@ import '../outbox_service.dart';
 import '../auth_service.dart';
 import '../conflict_service.dart';
 import '../../models/models.dart';
+import '../../utils/user_messages.dart';
 import '../subscription_service.dart';
 
 enum SyncHealth { idle, syncing, offline, error }
@@ -52,10 +54,22 @@ class SyncEngineService {
   StreamSubscription<bool>? _connSub;
   StreamSubscription<int>? _pendingSub;
   Timer? _timer;
+  Timer? _watchdog;
   bool _started = false;
   bool _isSyncing = false;
   bool _stopRequested = false;
   bool _authFailed = false;
+
+  /// Recovery state. A failed tick grows a jittered exponential backoff so a
+  /// dead backend is not hammered; a successful tick resets it. The watchdog
+  /// guarantees the ticker is never silently dead (long uptime, platform
+  /// timer suspension, or a missed reconnect event).
+  int _consecutiveFailures = 0;
+  DateTime? _lastSuccessfulTickAt;
+  final Random _random = Random();
+  static const Duration _maxBackoff = Duration(seconds: 60);
+  static const Duration _watchdogInterval = Duration(seconds: 30);
+  static const Duration _staleTickThreshold = Duration(seconds: 150);
 
   /// Set when a reconnect or pending-event trigger fired while a tick was running.
   /// The next tick completion will re-trigger once to avoid losing the event.
@@ -76,6 +90,14 @@ class SyncEngineService {
       _setHealth(online ? SyncHealth.idle : SyncHealth.offline);
       if (online) {
         final resetCount = await OutboxService(_db).resetFailedForSync();
+        // Clear the retry backoff and recover uploads interrupted by the outage.
+        _consecutiveFailures = 0;
+        await _resetUploadingToPending();
+        if (_authFailed) {
+          // The backend is back; a token rejected during the outage must not
+          // keep sync switched off forever.
+          await _attemptAuthRecovery();
+        }
         final pendingCount = await _outbox.pendingCount();
         debugPrint(
             '[SYNC] Reconnect detected — pendingOutbox=$pendingCount failedReset=$resetCount');
@@ -102,12 +124,9 @@ class SyncEngineService {
       }
     });
 
-    _timer = Timer.periodic(_tickInterval, (_) {
-      // ignore: unawaited_futures
-      _tick();
-    });
-    // ignore: unawaited_futures
-    _tick();
+    _watchdog?.cancel();
+    _watchdog = Timer.periodic(_watchdogInterval, (_) => _watchdogCheck());
+    _scheduleNext(Duration.zero);
   }
 
   void resetAuthFailed() {
@@ -116,7 +135,93 @@ class SyncEngineService {
 
   Future<void> syncNow() async {
     _authFailed = false;
+    _consecutiveFailures = 0;
     await _tick();
+  }
+
+  // ── Recovery scheduling ──────────────────────────────────────────────────
+
+  void _scheduleNext(Duration delay) {
+    _timer?.cancel();
+    if (!_started || _stopRequested) return;
+    _timer = Timer(delay, () {
+      if (!_started || _stopRequested) return;
+      // ignore: unawaited_futures
+      _tick();
+    });
+  }
+
+  /// Jittered exponential backoff: 8s doubling to a 60s ceiling, +/- 10%.
+  Duration _backoffDelay() {
+    final attempt = _consecutiveFailures.clamp(0, 4);
+    final exponentialMs = _tickInterval.inMilliseconds * (1 << attempt);
+    final cappedMs = min(exponentialMs, _maxBackoff.inMilliseconds);
+    final jitter = (_random.nextDouble() * 0.2 - 0.1) * cappedMs;
+    final delayMs = (cappedMs + jitter).round().clamp(1000, 90000);
+    return Duration(milliseconds: delayMs);
+  }
+
+  void _watchdogCheck() {
+    if (!_started || _stopRequested || _isSyncing) return;
+    final last = _lastSuccessfulTickAt;
+    final stale = last == null ||
+        DateTime.now().difference(last) > _staleTickThreshold;
+    if (!stale) return;
+    debugPrint(
+        '[SYNC ENGINE] Watchdog: no successful tick since $last — forcing recovery tick');
+    // ignore: unawaited_futures
+    _tick();
+  }
+
+  /// Retries the silent token refresh after an auth failure.
+  ///
+  /// The auth-failed latch previously survived indefinitely: once a refresh
+  /// failed while the backend was down (or while a rotated token was already
+  /// revoked), every later tick returned immediately and only an app restart or
+  /// a manual re-login could resume sync.
+  Future<bool> _attemptAuthRecovery() async {
+    final hasSession = await _identity.isAuthenticated;
+    if (!hasSession) {
+      // Signed out (or a previous forced logout completed). Nothing to sync
+      // until a new login calls resumeSync().
+      _setHealth(SyncHealth.idle);
+      return false;
+    }
+    final baseUrl = _connection.baseUrl;
+    if (baseUrl.trim().isEmpty) return false;
+    final online = await _connection.checkBackendReachability();
+    if (!online) {
+      _setHealth(SyncHealth.offline);
+      return false;
+    }
+    final authClient =
+        ApiAuthClient(baseUrl: baseUrl, identityService: _identity);
+    try {
+      final newToken = await authClient.refreshToken();
+      if (newToken != null && newToken.isNotEmpty) {
+        _authFailed = false;
+        _consecutiveFailures = 0;
+        // Interrupted uploads were left UPLOADING; make them retryable again.
+        await _resetUploadingToPending();
+        debugPrint('[SYNC ENGINE] Auth recovered via silent refresh.');
+        return true;
+      }
+      debugPrint(
+          '[SYNC ENGINE] Refresh token rejected by backend — invalidating session.');
+      _authFailed = true;
+      _setHealth(SyncHealth.error);
+      try {
+        await AuthService()
+            .handleForcedSecurityLogout(reason: 'session_invalidated');
+      } catch (logoutErr) {
+        debugPrint('[SYNC ENGINE] Forced logout failed: $logoutErr');
+      }
+      return false;
+    } catch (e) {
+      debugPrint('[SYNC ENGINE] Auth recovery blocked by network: $e');
+      _setHealth(SyncHealth.offline);
+      return false;
+    }
   }
 
   /// Synchronously uploads the SHOP_DELETED event for [shopId] to the backend
@@ -316,6 +421,8 @@ class SyncEngineService {
     _connSub = null;
     _pendingSub = null;
     _timer = null;
+    _watchdog?.cancel();
+    _watchdog = null;
 
     // Poll until any in-flight tick finishes (max 3 seconds)
     final deadline = DateTime.now().add(const Duration(seconds: 3));
@@ -323,7 +430,9 @@ class SyncEngineService {
       await Future.delayed(const Duration(milliseconds: 50));
     }
 
-    _connection.dispose();
+    // ConnectionService is a process-wide singleton also used by auth, the
+    // subscription client and the UI. Disposing it here permanently closed its
+    // status streams and left sync unable to observe the backend coming back.
     _setHealth(SyncHealth.idle);
     debugPrint('[SYNC] Paused');
   }
@@ -361,12 +470,20 @@ class SyncEngineService {
   }
 
   Future<void> _tick() async {
-    if (!_started || _stopRequested || _authFailed) return;
+    if (!_started || _stopRequested) return;
     if (_isSyncing) return;
     _isSyncing = true;
     _reconnectPending = false;
+    var tickSucceeded = false;
 
     try {
+      if (_authFailed) {
+        final recovered = await _attemptAuthRecovery();
+        if (!recovered) {
+          _setHealth(SyncHealth.error);
+          return;
+        }
+      }
       // --- STUCK UPLOADING RECOVERY ---
       try {
         final stuckCutoff =
@@ -474,12 +591,20 @@ class SyncEngineService {
       }
 
       _setHealth(SyncHealth.idle);
+      tickSucceeded = true;
       debugPrint('[SYNC ENGINE] Tick complete — health=idle');
     } catch (e) {
       debugPrint('[SYNC ENGINE] Sync tick error: $e');
       _setHealth(SyncHealth.error);
     } finally {
       _isSyncing = false;
+      if (tickSucceeded) {
+        _consecutiveFailures = 0;
+        _lastSuccessfulTickAt = DateTime.now();
+      } else {
+        _consecutiveFailures = (_consecutiveFailures + 1).clamp(0, 20);
+      }
+      _scheduleNext(tickSucceeded ? _tickInterval : _backoffDelay());
       // If a reconnect fired while this tick was running, schedule one more tick
       // immediately so the pending events those reconnects triggered are not lost.
       if (_reconnectPending && _started && !_stopRequested && !_authFailed) {
@@ -793,18 +918,19 @@ class SyncEngineService {
             final String requiredAction;
 
             if (isSale) {
-              conflictTitle = 'Sale Could Not Be Completed';
+              conflictTitle = 'Sale not completed';
               final qtyStr = saleQty != null
                   ? '${saleQty.toStringAsFixed(0)} unit(s) of '
                   : '';
+              // Users see a short explanation; the raw server reason stays in
+              // conflictData and the developer log below.
               conflictBody =
-                  'Your sale of $qtyStr"$itemName" was saved on this device but was rejected '
-                  'by the server when it synced. The sale has NOT been counted as completed '
-                  'and no stock was deducted on the server. '
-                  'Reason: $reason';
+                  'Your sale of $qtyStr"$itemName" was saved on this device but '
+                  'the server rejected it. ${humanizeConflictReason(reason)} '
+                  'The sale was not counted and no stock was deducted on the server.';
               whatHappened =
                   'This device recorded a sale of $qtyStr"$itemName" while offline. '
-                  'When the sale reached the server it was rejected because: $reason';
+                  'The server refused it: ${humanizeConflictReason(reason)}';
               whatSystemDid =
                   'The sale was NOT saved on the server. No revenue, profit, or stock '
                   'changes were applied on the server for this transaction. '
@@ -816,10 +942,9 @@ class SyncEngineService {
                   'If the goods were NOT dispensed, no further action is required — '
                   'the transaction is cancelled.';
             } else if (isProduct) {
-              conflictTitle = 'Product Change Rejected';
-              conflictBody =
-                  'A change to "$entityName" was rejected by the server. '
-                  'Reason: $reason';
+              conflictTitle = 'Product change not saved';
+              conflictBody = 'Product not updated. '
+                  '${humanizeConflictReason(reason)}';
               whatHappened =
                   'This device sent a "$opType" operation for "$entityName" '
                   'which was rejected by the server.';
@@ -828,10 +953,9 @@ class SyncEngineService {
               requiredAction =
                   'Review the product record and correct the conflicting data, then retry.';
             } else {
-              conflictTitle = 'Sync Operation Rejected';
-              conflictBody =
-                  'A "$opType" operation on "$entityName" was rejected. '
-                  'Reason: $reason';
+              conflictTitle = 'Change not saved';
+              conflictBody = 'Change not saved. '
+                  '${humanizeConflictReason(reason)}';
               whatHappened =
                   'This device sent a "$opType" event that the server rejected.';
               whatSystemDid = 'The operation was not applied on the server.';
@@ -1323,6 +1447,8 @@ class SyncEngineService {
         (resp['productStocks'] as List?)?.whereType<Map>().toList() ?? [];
     final notifications =
         (resp['notifications'] as List?)?.whereType<Map>().toList() ?? [];
+    final settings =
+        (resp['settings'] as List?)?.whereType<Map>().toList() ?? [];
 
     await _db.transaction(() async {
       for (var index = 0; index < products.length; index++) {
@@ -1421,6 +1547,24 @@ class SyncEngineService {
         }
       }
     });
+
+    // `/sync/initial` also carries the business-wide settings. Without this a
+    // device that signed in fresh never received the shop profile (name, phone,
+    // logo) or the shared currency preference. Empty values are skipped so a
+    // locally created logo/profile queued for upload is never wiped by an older
+    // server row.
+    for (final entry in settings) {
+      final key = entry['key']?.toString() ?? '';
+      final value = entry['value']?.toString() ?? '';
+      if (key.isEmpty || value.isEmpty) continue;
+      if (DatabaseService.isLocalOnlySetting(key)) continue;
+      try {
+        await DatabaseService().saveSetting(key, value, isFromSync: true);
+        debugPrint('[SETTINGS SYNC] Initial setting applied: key=$key');
+      } catch (e) {
+        debugPrint('[SETTINGS SYNC] Could not apply initial setting $key: $e');
+      }
+    }
   }
 
   Future<void> _markEntitySynced(String table, String recordId,
@@ -1664,6 +1808,28 @@ class SyncEngineService {
     return true;
   }
 
+  /// True when this device holds batch rows for [productId] in [branchId].
+  ///
+  /// The batch ledger is authoritative for stock: a server snapshot that lags
+  /// behind a restock must never overwrite it, because the next sale would
+  /// then "bring back" the missing quantity.
+  Future<bool> _hasLocalBatchLedger(
+      String shopId, String productId, String branchId) async {
+    if (shopId.isEmpty || productId.isEmpty) return false;
+    final branch = branchId.trim().isEmpty ? 'main' : branchId.trim();
+    final row = await _db.customSelect(
+      'SELECT 1 FROM batches WHERE shop_id = ? AND item_id = ? '
+      "AND (branch_id = ? OR (branch_id IS NULL AND ? = 'main')) LIMIT 1",
+      variables: [
+        Variable.withString(shopId),
+        Variable.withString(productId),
+        Variable.withString(branch),
+        Variable.withString(branch),
+      ],
+    ).getSingleOrNull();
+    return row != null;
+  }
+
   @visibleForTesting
   Future<void> applyRemoteUpsertForTest(
       String table, String recordId, Map<String, dynamic> payload) =>
@@ -1811,6 +1977,14 @@ class SyncEngineService {
               pendingForProduct.isNotEmpty || pendingItemForProduct.isNotEmpty;
         }
 
+        // A non-empty batch ledger here is authoritative: a server snapshot
+        // that lags behind a restock (125 arriving as 120) must not be applied.
+        final hasLocalLedger = await _hasLocalBatchLedger(
+          incomingShopId.isNotEmpty ? incomingShopId : (local?.shopId ?? ''),
+          recordId,
+          effectiveBranch,
+        );
+
         debugPrint(
             '[PRODUCT SYNC] Remote upsert: recordId=$recordId branchId=$effectiveBranch name=$effectiveName hasPendingStockEvents=$hasPendingStockEvents');
 
@@ -1826,23 +2000,33 @@ class SyncEngineService {
                 // If we have pending stock-modifying events in the outbox, preserve the local
                 // quantity to avoid a double-decrement. The canonical quantity will be recomputed
                 // by forceRecalculate after all pending events are flushed.
-                quantity: (hasPendingStockEvents && local != null)
+                quantity: ((hasPendingStockEvents || hasLocalLedger) &&
+                        local != null)
                     ? local.quantity
                     : (incomingQty ?? local?.quantity ?? 0.0),
-                buyingPrice: (payload['buyingPrice'] as num?)?.toDouble() ??
-                    (payload['buying_price'] as num?)?.toDouble() ??
-                    (payload['costPrice'] as num?)?.toDouble() ??
-                    (payload['cost_price'] as num?)?.toDouble() ??
-                    0.0,
-                sellingPrice: (payload['sellingPrice'] as num?)?.toDouble() ??
-                    (payload['selling_price'] as num?)?.toDouble() ??
-                    (payload['price'] as num?)?.toDouble() ??
-                    0.0,
+                // Zero-price guard: a remote snapshot without prices (or one
+                // that carries 0) must never wipe the price this device holds.
+                buyingPrice: _resolveSyncedPrice(
+                    (payload['buyingPrice'] as num?)?.toDouble() ??
+                        (payload['buying_price'] as num?)?.toDouble() ??
+                        (payload['costPrice'] as num?)?.toDouble() ??
+                        (payload['cost_price'] as num?)?.toDouble(),
+                    local?.buyingPrice),
+                sellingPrice: _resolveSyncedPrice(
+                    (payload['sellingPrice'] as num?)?.toDouble() ??
+                        (payload['selling_price'] as num?)?.toDouble() ??
+                        (payload['price'] as num?)?.toDouble(),
+                    local?.sellingPrice),
                 lowStockThreshold: Value(
                     (payload['lowStockThreshold'] as num?)?.toInt() ??
                         (payload['min_stock_threshold'] as num?)?.toInt() ??
                         5),
-                expiryDate: Value(DateTime.tryParse(rawExpiry ?? '')?.toUtc()),
+                // A payload that carries no expiry must never erase a date the
+                // device already knows: remote product snapshots routinely omit
+                // fields this app writes locally, and nulling them silently
+                // removed the badge and the expiry alerts.
+                expiryDate: Value(DateTime.tryParse(rawExpiry ?? '')?.toUtc() ??
+                    local?.expiryDate),
                 batchNumber: Value(payload['batchNumber']?.toString() ??
                     payload['batch_number']?.toString()),
                 imageUrl: Value(payload['imageUrl']?.toString() ??
@@ -1861,7 +2045,8 @@ class SyncEngineService {
         // after refunds, restocks, or transfers without waiting for a batch recalculate.
         if (incomingQty != null &&
             incomingShopId.isNotEmpty &&
-            !hasPendingStockEvents) {
+            !hasPendingStockEvents &&
+            !hasLocalLedger) {
           await _db.into(_db.productStocks).insertOnConflictUpdate(
                 ProductStocksCompanion.insert(
                   shopId: incomingShopId,
@@ -1874,41 +2059,45 @@ class SyncEngineService {
               );
           debugPrint(
               '[PRODUCT SYNC] product_stocks updated: productId=$recordId branchId=$effectiveBranch qty=$incomingQty');
-        } else if (hasPendingStockEvents && incomingShopId.isNotEmpty) {
-          // Recompute from batch ledger to reconcile any in-flight stock events
+        } else if ((hasPendingStockEvents || hasLocalLedger) &&
+            incomingShopId.isNotEmpty) {
+          // Recompute from this device's batch ledger instead of trusting a
+          // snapshot that is stale relative to local sales/restocks.
           await DatabaseService().forceRecalculate(incomingShopId, recordId,
               branchId: effectiveBranch);
           debugPrint(
-              '[PRODUCT SYNC] product_stocks skipped snapshot — forceRecalculate ran for $recordId (hasPendingStockEvents=true)');
+              '[PRODUCT SYNC] product_stocks skipped snapshot — forceRecalculate ran for $recordId (hasPendingStockEvents=$hasPendingStockEvents hasLocalLedger=$hasLocalLedger)');
 
-          // Notify user that their in-flight events took precedence over this snapshot.
-          await ConflictService().record(
-            conflictId: 'stock_snapshot_${recordId}_${effectiveBranch}',
-            shopId: incomingShopId,
-            branchId: effectiveBranch,
-            type: ConflictType.stockSnapshotConflict,
-            affectedEntityType: 'products',
-            affectedEntityId: recordId,
-            affectedEntityName: effectiveName,
-            title: 'Stock Level Conflict Detected',
-            body:
-                'A stock update for "$effectiveName" arrived from the server while this device had unsent sales or restocks pending. '
-                'GM Inventory Everywhere preserved your local stock count and recalculated from your batch records.',
-            whatHappened:
-                'The server sent a stock snapshot for "$effectiveName" while this device had pending outbox events (sales, purchases, or transfers) for the same product.',
-            whatSystemDid:
-                'The server snapshot was ignored. Local stock was recalculated from the batch ledger (forceRecalculate). '
-                'Once all pending events are flushed to the server the server will emit a fresh authoritative snapshot.',
-            requiredAction: null,
-            requiresAction: false,
-            severity: ConflictSeverity.low,
-            conflictData: {
-              'product_id': recordId,
-              'branch_id': effectiveBranch,
-              'server_snapshot_qty': incomingQty,
-              'local_qty': local?.quantity,
-            },
-          );
+          if (hasPendingStockEvents) {
+            // Notify user that their in-flight events took precedence over this snapshot.
+            await ConflictService().record(
+              conflictId: 'stock_snapshot_${recordId}_${effectiveBranch}',
+              shopId: incomingShopId,
+              branchId: effectiveBranch,
+              type: ConflictType.stockSnapshotConflict,
+              affectedEntityType: 'products',
+              affectedEntityId: recordId,
+              affectedEntityName: effectiveName,
+              title: 'Stock updated on another device',
+              body:
+                  'Another device changed the stock for "$effectiveName". '
+                  'Your pending sales and restocks were kept and the quantity was recalculated.',
+              whatHappened:
+                  'A stock update for "$effectiveName" arrived while this device still had unsaved sales or restocks.',
+              whatSystemDid:
+                  'The incoming snapshot was not applied. Stock was recalculated from this device\'s batch records so no sale is lost. '
+                  'The server will send a fresh quantity after the pending changes upload.',
+              requiredAction: null,
+              requiresAction: false,
+              severity: ConflictSeverity.low,
+              conflictData: {
+                'product_id': recordId,
+                'branch_id': effectiveBranch,
+                'server_snapshot_qty': incomingQty,
+                'local_qty': local?.quantity,
+              },
+            );
+          }
         }
         break;
       case 'app_settings':
@@ -2014,16 +2203,22 @@ class SyncEngineService {
                 branchId: Value(branchId),
                 itemId: itemId,
                 quantity: (payload['quantity'] as num?)?.toDouble() ?? 0.0,
-                buyingPrice: (payload['buyingPrice'] as num?)?.toDouble() ??
-                    (payload['buying_price'] as num?)?.toDouble() ??
-                    (payload['costPrice'] as num?)?.toDouble() ??
-                    (payload['cost_price'] as num?)?.toDouble() ??
-                    0.0,
-                sellingPrice: Value(
+                // Zero-price guard: a restock batch arriving from another
+                // device must not zero a price we already know locally.
+                buyingPrice: _resolveSyncedPrice(
+                    (payload['buyingPrice'] as num?)?.toDouble() ??
+                        (payload['buying_price'] as num?)?.toDouble() ??
+                        (payload['costPrice'] as num?)?.toDouble() ??
+                        (payload['cost_price'] as num?)?.toDouble(),
+                    localBatch?.buyingPrice),
+                sellingPrice: Value(_resolveSyncedPrice(
                     (payload['sellingPrice'] as num?)?.toDouble() ??
                         (payload['selling_price'] as num?)?.toDouble() ??
-                        (payload['price'] as num?)?.toDouble()),
-                expiryDate: Value(expiry),
+                        (payload['price'] as num?)?.toDouble(),
+                    localBatch?.sellingPrice)),
+                // Same rule as products: an expiry-less remote update keeps the
+                // locally recorded date instead of clearing it.
+                expiryDate: Value(expiry ?? localBatch?.expiryDate),
                 batchNumber: Value(payload['batchNumber']?.toString() ??
                     payload['batch_number']?.toString()),
                 timestamp: DateTime.tryParse(payload['timestamp']?.toString() ??
@@ -2447,16 +2642,25 @@ class SyncEngineService {
             'main';
         final sQty = (payload['quantity'] as num?)?.toDouble() ?? 0.0;
         if (sShopId.isNotEmpty && sProductId.isNotEmpty) {
-          await _db.into(_db.productStocks).insertOnConflictUpdate(
-                ProductStocksCompanion.insert(
-                  shopId: sShopId,
-                  productId: sProductId,
-                  branchId: sBranchId,
-                  quantity: Value(sQty),
-                  syncStatus: const Value('synced'),
-                  lastModified: Value(DateTime.now().toUtc()),
-                ),
-              );
+          // The batch ledger is authoritative for stock on this device: never
+          // let a lagging snapshot overwrite it, recompute from the ledger.
+          if (await _hasLocalBatchLedger(sShopId, sProductId, sBranchId)) {
+            await DatabaseService().forceRecalculate(sShopId, sProductId,
+                branchId: sBranchId);
+            debugPrint(
+                '[PRODUCT SYNC] product_stocks snapshot skipped — recalculated from batch ledger: productId=$sProductId branchId=$sBranchId snapshotQty=$sQty');
+          } else {
+            await _db.into(_db.productStocks).insertOnConflictUpdate(
+                  ProductStocksCompanion.insert(
+                    shopId: sShopId,
+                    productId: sProductId,
+                    branchId: sBranchId,
+                    quantity: Value(sQty),
+                    syncStatus: const Value('synced'),
+                    lastModified: Value(DateTime.now().toUtc()),
+                  ),
+                );
+          }
         }
         break;
       case 'notifications':
@@ -2688,6 +2892,14 @@ List<Map<String, dynamic>> _parseBatchAllocationsHelper(
   ];
 }
 
+
+/// Keeps a real (strictly positive) price when the incoming snapshot has none
+/// or carries 0, falling back to the price already stored on this device.
+double _resolveSyncedPrice(double? incoming, double? local) {
+  if (incoming != null && incoming > 0) return incoming;
+  if (local != null && local > 0) return local;
+  return 0.0;
+}
 
 /// Safe double parser that handles String, int, and double JSON values.
 /// Falls back to [fallback] (default 0.0) when the value is null or unparseable.

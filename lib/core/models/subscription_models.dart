@@ -160,6 +160,33 @@ enum Feature {
   shopSettings,
 }
 
+/// Parses stored add-ons without throwing on a name this build does not
+/// know. One unknown value used to make the whole subscription row
+/// unreadable, which surfaced as a silent reset to Trial.
+List<SubscriptionAddOn> _parseAddOns(Object? raw) {
+  Iterable<dynamic> names = const [];
+  if (raw is List) {
+    names = raw;
+  } else if (raw is String && raw.trim().isNotEmpty) {
+    try {
+      final decoded = jsonDecode(raw);
+      names = decoded is List ? decoded : const [];
+    } catch (_) {
+      names = const [];
+    }
+  }
+  final result = <SubscriptionAddOn>[];
+  for (final name in names) {
+    for (final candidate in SubscriptionAddOn.values) {
+      if (candidate.name == name.toString()) {
+        result.add(candidate);
+        break;
+      }
+    }
+  }
+  return result;
+}
+
 class ActiveSubscription {
   final String shopId;
   final SubscriptionPlan plan;
@@ -252,6 +279,11 @@ class ActiveSubscription {
           Feature.branchAnalytics,
           Feature.prioritySync,
           Feature.advancedMonitoring,
+          // Advanced analytics is part of Enterprise, not a separate add-on:
+          // Enterprise shops must keep it after a restart or a re-sync even
+          // when they never bought the old "Advanced Analytics Pack".
+          Feature.advancedReports,
+          Feature.analyticsDashboard,
         ];
       case SubscriptionPlan.free:
       case SubscriptionPlan.none:
@@ -289,9 +321,7 @@ class ActiveSubscription {
       ),
       activationDate: DateTime.parse(map['activationDate']),
       expiryDate: DateTime.parse(map['expiryDate']),
-      addOns: (jsonDecode(map['addOns'] ?? '[]') as List)
-          .map((e) => SubscriptionAddOn.values.firstWhere((f) => f.name == e))
-          .toList(),
+      addOns: _parseAddOns(map['addOns']),
       isTrial: map['isTrial'] == true || map['isTrial'] == 1,
       userLimit: map['userLimit'] ?? 3,
       branchLimit: map['branchLimit'] ?? 1,

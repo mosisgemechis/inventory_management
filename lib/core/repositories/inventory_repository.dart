@@ -13,10 +13,36 @@ class InventoryRepository {
   final _uuid = Uuid();
 
   DateTime? _parseDate(dynamic val) => parseDT(val);
+
+  /// Generates a human-readable batch label for a new batch.
+  ///
+  /// Batch numbers are internal bookkeeping only: users never type one. The
+  /// batch's true identity remains its UUID [id]; this label keeps batch
+  /// history readable in audit trails and reports.
+  String _generateBatchNumber() {
+    final now = DateTime.now();
+    String two(int v) => v.toString().padLeft(2, '0');
+    final stamp = '${now.year}${two(now.month)}${two(now.day)}'
+        '-${two(now.hour)}${two(now.minute)}${two(now.second)}';
+    final suffix = _uuid.v4().replaceAll('-', '').substring(0, 4).toUpperCase();
+    return 'B-$stamp-$suffix';
+  }
+
   double _parseAmount(dynamic val, {double fallback = 0.0}) {
     if (val == null) return fallback;
     if (val is num) return val.toDouble();
     return double.tryParse(val.toString().trim()) ?? fallback;
+  }
+
+  /// First strictly-positive candidate, or 0.0 when every candidate is
+  /// missing/zero. Used so a price is never replaced by 0 when a real one is
+  /// already known (a restock form with a blank price field, a remote snapshot
+  /// without prices, etc.).
+  double _firstPositivePrice(List<double?> candidates) {
+    for (final c in candidates) {
+      if (c != null && c > 0) return c;
+    }
+    return 0.0;
   }
 
   Future<String> registerItem(AppUser user, Map<String, dynamic> data,
@@ -146,7 +172,15 @@ class InventoryRepository {
           },
           silent: true);
     } else {
-      await _recalculateItemStock(user.shopId, id);
+      await _recalculateItemStock(user.shopId, id, branchId: branchId);
+    }
+
+    // A brand-new product still needs its expiry alert: the restock above is
+    // silent, so the stock triggers never ran for it.
+    final created = await _local.query('products',
+        where: 'id = ?', whereArgs: [id], limit: 1);
+    if (created.isNotEmpty) {
+      await _refreshExpiryAlert(user.shopId, created.first, branchId: branchId);
     }
 
     await recordAuditLog(user.shopId, user.username, 'ADD_PRODUCT',
@@ -202,52 +236,133 @@ class InventoryRepository {
           branchId: effectiveBranchId);
     }
 
-    final ed = product['expiryDate'];
-    final exp = _parseDate(ed);
-    if (exp != null) {
-      final now = DateTime.now();
-      if (exp.isBefore(now)) {
-        await _local.addNotification({
-          'id': _uuid.v4(),
-          'shopId': user.shopId,
-          'branchId': effectiveBranchId,
-          'title': 'EXPIRED',
-          'message': '$name has reached its expiration date.',
-          'type': 'expired',
-          'targetRole': 'all',
-          'itemId': id,
-          'route': 'inventory',
-        });
-      } else {
-        // Not expired - clear expired notice
-        await _local.clearProductNotifications(user.shopId, id, 'expired',
-            branchId: effectiveBranchId);
-        final days = exp.difference(now).inDays;
-        if (days <= 30) {
-          await _local.addNotification({
-            'id': _uuid.v4(),
-            'shopId': user.shopId,
-            'branchId': effectiveBranchId,
-            'title': 'EXPIRING SOON',
-            'message': '$name will expire in $days days.',
-            'type': 'expiring_soon',
-            'targetRole': 'all',
-            'itemId': id,
-            'route': 'inventory',
-          });
-        } else {
-          // Clear soon notice if we have plenty of time
-          await _local.clearProductNotifications(
-              user.shopId, id, 'expiring_soon',
-              branchId: effectiveBranchId);
-        }
-      }
+    await _refreshExpiryAlert(user.shopId, product,
+        branchId: effectiveBranchId);
+  }
+
+  /// Adds, refreshes or clears the expiry alerts for one product.
+  ///
+  /// The product's cached expiry is the soonest active batch expiry (maintained
+  /// by [_recalculateItemStock]), so this stays correct after restocks and
+  /// product-level expiry edits.
+  Future<void> _refreshExpiryAlert(String shopId, Map<String, dynamic> product,
+      {String? branchId}) async {
+    final effectiveBranchId =
+        branchId ?? product['branchId']?.toString() ?? 'main';
+    final id = product['id'];
+    final name = product['name'];
+
+    // The soonest OPEN batch expiry is the source of truth: the product-level
+    // cache can be stale (e.g. right after the expiring batch was sold out),
+    // which used to leave the "Expiring soon" warning on screen with no such
+    // stock left. Reading the ledger here clears the warning on the sale itself.
+    final db = _local.db;
+    final openBatches = await (db.select(db.batches)
+          ..where((t) =>
+              t.shopId.equals(shopId) &
+              t.itemId.equals(id.toString()) &
+              t.quantity.isBiggerThanValue(0)))
+        .get();
+    DateTime? exp;
+    for (final b in openBatches) {
+      final batchExpiry = b.expiryDate;
+      if (batchExpiry == null) continue;
+      final local = batchExpiry.toLocal();
+      if (exp == null || local.isBefore(exp!)) exp = local;
+    }
+    // Fall back to the product's cached expiry: it is maintained from this
+    // same ledger by _recalculateItemStock, and covers the Product Info case
+    // where no batch ever carried an expiry date.
+    if (exp == null) {
+      exp = _parseDate(
+          product['expiryDate'] ?? product['expiry'] ?? product['exp']);
+    }
+
+    // Clear every stale expiry alert first — both the stock-trigger types and
+    // the legacy scan types — then re-raise the one that still applies below,
+    // so no warning survives the stock that caused it.
+    for (final staleType in const [
+      'expired',
+      'expiring_soon',
+      'expired_product',
+      'expiry_warning',
+    ]) {
+      await _local.clearProductNotifications(shopId, id, staleType,
+          branchId: effectiveBranchId);
+    }
+
+    if (exp == null) {
+      await _local.clearProductNotifications(shopId, id, 'expired',
+          branchId: effectiveBranchId);
+      await _local.clearProductNotifications(shopId, id, 'expiring_soon',
+          branchId: effectiveBranchId);
+      return;
+    }
+
+    final now = DateTime.now();
+    if (expiryDaysLeft(exp, now: now) < 0) {
+      await _local.addNotification({
+        'id': _uuid.v4(),
+        'shopId': shopId,
+        'branchId': effectiveBranchId,
+        'title': 'EXPIRED',
+        'message': '$name has reached its expiration date.',
+        'type': 'expired',
+        'targetRole': 'all',
+        'itemId': id,
+        'route': 'inventory',
+      });
+      return;
+    }
+
+    await _local.clearProductNotifications(shopId, id, 'expired',
+        branchId: effectiveBranchId);
+    final days = expiryDaysLeft(exp, now: now);
+    if (days <= 30) {
+      await _local.addNotification({
+        'id': _uuid.v4(),
+        'shopId': shopId,
+        'branchId': effectiveBranchId,
+        'title': 'EXPIRING SOON',
+        'message': '$name will expire ${days == 0 ? 'today' : 'in $days days'}.',
+        'type': 'expiring_soon',
+        'targetRole': 'all',
+        'itemId': id,
+        'route': 'inventory',
+      });
     } else {
-      // No expiry at all - clear all related warnings
-      await _local.clearProductNotifications(user.shopId, id, 'expired',
+      await _local.clearProductNotifications(shopId, id, 'expiring_soon',
           branchId: effectiveBranchId);
-      await _local.clearProductNotifications(user.shopId, id, 'expiring_soon',
-          branchId: effectiveBranchId);
+    }
+  }
+
+  /// Re-runs the expiry alert for a product after its dates were edited.
+  Future<void> refreshExpiryAlerts({
+    required String shopId,
+    required String itemId,
+    required String branchId,
+  }) async {
+    final rows = await _local.query('products',
+        where: 'id = ?', whereArgs: [itemId], limit: 1);
+    if (rows.isEmpty) return;
+    if (rows.first['shopId']?.toString() != shopId) return;
+    await _refreshExpiryAlert(shopId, rows.first, branchId: branchId);
+  }
+
+  /// Re-raises the expiry alerts for every product whose expiry is within the
+  /// alert window. Run after a restart so alerts that were cleared while the
+  /// product's expiry cache was stale come back with the badge.
+  Future<void> refreshShopExpiryAlerts(String shopId) async {
+    final rows = await _local.query('products',
+        where: 'shop_id = ?', whereArgs: [shopId]);
+    final now = DateTime.now();
+    for (final product in rows) {
+      final exp = _parseDate(
+          product['expiryDate'] ?? product['expiry'] ?? product['exp']);
+      if (exp == null) continue;
+      if (expiryDaysLeft(exp, now: now) > 30) continue;
+      await _refreshExpiryAlert(shopId, product,
+          branchId: product['branchId']?.toString());
     }
   }
 
@@ -491,7 +606,7 @@ class InventoryRepository {
   }
 
   /// THE BATCH ENGINE: Direct/Global Restock Logic
-  /// Implements "Traceable Batch Inventory" Smart-Merge
+  /// Every restock appends an independent, traceable batch record.
   Future<void> recordRestock(AppUser user, Map<String, dynamic> restockData,
       {bool isPurchase = false,
       bool silent = false,
@@ -521,54 +636,64 @@ class InventoryRepository {
       incomingExpiryStr = utc.toIso8601String();
     }
 
-    // 1. Fetch existing batches for smart-merge (limited to THIS branch)
     final branchId = restockData['branchId'] ?? user.branchId;
-    var existingBatches = await _local.query('batches',
-        where:
-            'shop_id = ? AND item_id = ? AND (branch_id = ? OR (branch_id IS NULL AND ? = "main"))',
-        whereArgs: [user.shopId, itemId, branchId, branchId]);
 
-    // 1. Prepare New Independent Batch Record (Master Fix Rule: NO REUSE)
+    // ZERO-PRICE GUARD: a restock that leaves a price field blank must never
+    // write 0 into the new batch (and from there into the product cache). Fall
+    // back to the price already recorded on the product.
+    final existingRows = await _local.query('products',
+        where: 'id = ?', whereArgs: [itemId], limit: 1);
+    final existingProduct =
+        existingRows.isNotEmpty ? existingRows.first : null;
+    final effectiveBuyingPrice = _firstPositivePrice([
+      _parseAmount(restockData['buyingPrice']),
+      existingProduct == null ? null : _parseAmount(existingProduct['buyingPrice']),
+    ]);
+    final effectiveSellingPrice = _firstPositivePrice([
+      _parseAmount(restockData['sellingPrice']),
+      existingProduct == null ? null : _parseAmount(existingProduct['sellingPrice']),
+    ]);
+
+    // Every restock creates its own batch: batches are never merged or reused,
+    // so historical quantities and batch numbers stay intact.
     final String activeBatchId = _uuid.v4();
-    final double newBatchTotal = incomingQty;
-    bool merged = false;
 
-    // Independent creation logic enforced: NO REUSE.
-
-    // 3. Perform the Batch Local Insert/Update
     final batchData = {
       'id': activeBatchId,
       'shopId': user.shopId,
       'itemId': itemId,
-      'quantity': newBatchTotal,
-      'buyingPrice': _parseAmount(restockData['buyingPrice']),
-      'sellingPrice': _parseAmount(restockData['sellingPrice']),
+      'quantity': incomingQty,
+      'buyingPrice': effectiveBuyingPrice,
+      'sellingPrice': effectiveSellingPrice,
       'expiry': incomingExpiryStr,
-      'batchNumber': restockData['batchNumber'] ?? '', // optional
+      // Batch labels are generated automatically; a legacy/imported value is
+      // preserved when present so historical records keep their numbering.
+      'batchNumber': _resolvedBatchNumber(restockData['batchNumber']),
       'timestamp': DateTime.now().toIso8601String(),
       'syncStatus': 0,
       'branchId': restockData['branchId'] ?? user.branchId,
       'type': restockData['type'] ?? (isPurchase ? 'purchase' : 'restock'),
     };
 
-    if (merged) {
-      await _local.update('batches', activeBatchId, batchData);
-    } else {
-      await _local.saveBatchRecord(batchData);
-    }
+    await _local.saveBatchRecord(batchData);
 
     // ── Update Product Threshold if specified ─────────────────────────────
     if (restockData.containsKey('lowStockThreshold')) {
       final lt = int.tryParse(restockData['lowStockThreshold'].toString());
       if (lt != null) {
-        await _local.update('products', itemId, {'low_stock_threshold': lt});
+        await _local.update('products', itemId, {
+          'shopId': user.shopId,
+          'branchId': branchId,
+          'lowStockThreshold': lt,
+        });
       }
     }
 
     await _recalculateItemStock(user.shopId, itemId,
         branchId: branchId,
-        overrideBuyingPrice: _parseAmount(restockData['buyingPrice']),
-        overrideSellingPrice: _parseAmount(restockData['sellingPrice']));
+        overrideBuyingPrice: effectiveBuyingPrice > 0 ? effectiveBuyingPrice : null,
+        overrideSellingPrice:
+            effectiveSellingPrice > 0 ? effectiveSellingPrice : null);
 
     // 4. Background Sync Removed
 
@@ -589,6 +714,11 @@ class InventoryRepository {
       if (updated.isNotEmpty)
         await _checkStockTriggers(user, updated.first, branchId: branchId);
     }
+  }
+
+  String _resolvedBatchNumber(dynamic provided) {
+    final existing = provided?.toString().trim() ?? '';
+    return existing.isNotEmpty ? existing : _generateBatchNumber();
   }
 
   double _getRawBuyingPrice(Map<String, dynamic> b) {
@@ -620,6 +750,76 @@ class InventoryRepository {
     await _recalculateItemStock(shopId, itemId, branchId: branchId);
   }
 
+  /// Aligns open batch expiry dates with a product-level expiry edit.
+  ///
+  /// Only batches that carry the previous product expiry are updated, so stock
+  /// purchased with a different expiry keeps its own date. Batch numbers and
+  /// batch identities are never touched.
+  Future<void> propagateProductExpiry({
+    required String shopId,
+    required String itemId,
+    required String branchId,
+    required DateTime? previousExpiry,
+    required DateTime? newExpiry,
+  }) async {
+    bool sameDay(DateTime a, DateTime b) =>
+        a.year == b.year && a.month == b.month && a.day == b.day;
+    if (previousExpiry == null && newExpiry == null) return;
+    if (previousExpiry != null &&
+        newExpiry != null &&
+        sameDay(previousExpiry, newExpiry)) {
+      return;
+    }
+
+    final batches = await _local.query(
+      'batches',
+      where:
+          'shop_id = ? AND item_id = ? AND (branch_id = ? OR (branch_id IS NULL AND ? = "main"))',
+      whereArgs: [shopId, itemId, branchId, branchId],
+    );
+    final normalizedExpiry = newExpiry == null
+        ? null
+        : DateTime.utc(newExpiry.year, newExpiry.month, newExpiry.day)
+            .toIso8601String();
+
+    for (final batch in batches) {
+      // Never rewrite history: batches whose stock is already sold/consumed
+      // keep the expiry they were received with.
+      final qty = (batch['quantity'] as num?)?.toDouble() ?? 0.0;
+      if (qty <= 0) continue;
+
+      final batchExpiry =
+          _parseDate(batch['expiry'] ?? batch['expiryDate'] ?? batch['exp']);
+      final matchesPrevious = previousExpiry == null
+          ? batchExpiry == null
+          : (batchExpiry != null && sameDay(batchExpiry, previousExpiry));
+      if (!matchesPrevious) continue;
+
+      // Send an explicit, complete payload: an expiry-only partial payload
+      // would let the server zero the batch quantity or prices.
+      await _local.update('batches', batch['id'].toString(), {
+        'id': batch['id'],
+        'shopId': shopId,
+        'branchId': batch['branchId'] ?? branchId,
+        'itemId': itemId,
+        'quantity': qty,
+        'buyingPrice': _getRawBuyingPrice(batch),
+        'sellingPrice': _getRawSellingPrice(batch),
+        'batchNumber': batch['batchNumber'] ?? batch['batch_number'],
+        'timestamp': batch['timestamp'],
+        'type': batch['type'],
+        'expiry': normalizedExpiry,
+      });
+    }
+
+    await _recalculateItemStock(shopId, itemId, branchId: branchId);
+    await refreshExpiryAlerts(
+      shopId: shopId,
+      itemId: itemId,
+      branchId: branchId,
+    );
+  }
+
   /// Recalculates and writes the branch-scoped stock cache for [itemId].
   ///
   /// Pricing rule (source-of-truth):
@@ -637,7 +837,36 @@ class InventoryRepository {
     String? branchId,
     bool queueDerivedSync = false,
   }) async {
-    final effectiveBranchId = branchId ?? 'main';
+    // The product row owns the branch identity. When a caller does not pass a
+    // branch (or passes one that differs from the row), fall back to the row's
+    // own branch so batches, stock and the expiry cache all stay aligned.
+    // products is keyed by (id, branch_id): the same product can exist in more
+    // than one branch after a transfer, so pick the row for the branch being
+    // recalculated instead of an arbitrary match.
+    final itemRows = await _local.query('products',
+        where: 'id = ?', whereArgs: [itemId]);
+    final requestedBranch = (branchId ?? '').toString().trim();
+    Map<String, dynamic>? itemRow;
+    if (requestedBranch.isNotEmpty) {
+      for (final row in itemRows) {
+        if ((row['branchId'] ?? '').toString().trim() == requestedBranch) {
+          itemRow = row;
+          break;
+        }
+      }
+    }
+    itemRow ??= itemRows.isNotEmpty ? itemRows.first : null;
+    final productBranchId =
+        itemRow != null ? (itemRow['branchId']?.toString().trim() ?? '') : '';
+    // Last-resort price fallback: what the product row already holds, so a
+    // recalculate can never turn a real price into 0.
+    final existingProductBuyingPrice =
+        itemRow != null ? _getRawBuyingPrice(itemRow) : 0.0;
+    final existingProductSellingPrice =
+        itemRow != null ? _getRawSellingPrice(itemRow) : 0.0;
+    final effectiveBranchId = requestedBranch.isNotEmpty
+        ? requestedBranch
+        : (productBranchId.isNotEmpty ? productBranchId : 'main');
 
     final List<Map<String, dynamic>> batches = await _local.query(
       'batches',
@@ -661,7 +890,10 @@ class InventoryRepository {
 
     double activeStock = 0.0;
     double expiredStock = 0.0; // tracked separately so UI shows real qty
-    DateTime? closestActiveExpiry;
+    // Soonest expiry carried by ANY batch that still has stock, expired ones
+    // included. This is the value cached on the product row: a product that
+    // still holds expired stock must read EXPIRED, not "Expiring soon".
+    DateTime? closestOpenExpiry;
     // Prices derived from the FIRST (oldest/soonest-expiring) active batch.
     double? fifoeBuyPrice;
     double? fifoeSellingPrice;
@@ -681,6 +913,9 @@ class InventoryRepository {
       bool isExpired = false;
 
       if (exp != null) {
+        if (closestOpenExpiry == null || exp.isBefore(closestOpenExpiry!)) {
+          closestOpenExpiry = exp;
+        }
         final expiryDay = DateTime(exp.year, exp.month, exp.day);
         if (expiryDay.isBefore(todayMidnight)) {
           isExpired = true;
@@ -689,12 +924,6 @@ class InventoryRepository {
           // the most recently-expired batch — best guess for historical price.
           expiredFallbackBuyPrice = _getRawBuyingPrice(b);
           expiredFallbackSellPrice = _getRawSellingPrice(b);
-        } else {
-          // Track closest non-expired expiry for the product-level expiry cache.
-          if (closestActiveExpiry == null ||
-              exp.isBefore(closestActiveExpiry!)) {
-            closestActiveExpiry = exp;
-          }
         }
       }
 
@@ -720,12 +949,18 @@ class InventoryRepository {
     //   2. Caller-supplied override (secondary, for new-stock operations).
     //   3. Expired batch fallback — preserves historical price when ALL stock
     //      has expired, so expired products never show 0 prices (Req #3).
-    final finalBuyPrice = (fifoeBuyPrice != null && fifoeBuyPrice! > 0)
-        ? fifoeBuyPrice!
-        : (overrideBuyingPrice ?? expiredFallbackBuyPrice ?? 0.0);
-    final finalSellPrice = (fifoeSellingPrice != null && fifoeSellingPrice! > 0)
-        ? fifoeSellingPrice!
-        : (overrideSellingPrice ?? expiredFallbackSellPrice ?? 0.0);
+    final finalBuyPrice = _firstPositivePrice([
+      fifoeBuyPrice,
+      overrideBuyingPrice,
+      expiredFallbackBuyPrice,
+      existingProductBuyingPrice,
+    ]);
+    final finalSellPrice = _firstPositivePrice([
+      fifoeSellingPrice,
+      overrideSellingPrice,
+      expiredFallbackSellPrice,
+      existingProductSellingPrice,
+    ]);
 
     final now2 = DateTime.now().toIso8601String();
     // Total physical quantity = active (sellable) + expired (unsellable but real).
@@ -746,23 +981,41 @@ class InventoryRepository {
     //    the Inventory screen shows the real physical count, not zero.
     final productsUpdate = <String, dynamic>{
       'quantity': totalStock,
-      'expiry': closestActiveExpiry?.toIso8601String(),
+      // The product-level expiry caches the soonest expiry of the stock that
+      // is still on hand, expired stock included — so a product holding expired
+      // batches reads EXPIRED instead of "Expiring soon":
+      //   • any batch still on hand carries a date -> cache the soonest one;
+      //   • every batch that carried a date was sold out -> CLEAR it, otherwise
+      //     the "Expiring soon" badge and its warning outlive the stock;
+      //   • no batch ever carried a date -> keep the expiry captured in
+      //     Product Info.
+      if (closestOpenExpiry != null)
+        'expiry': closestOpenExpiry.toIso8601String()
+      else if (batches.any((b) => _getRawExpiryDate(b) != null))
+        'expiry': null,
       'buyingPrice': finalBuyPrice,
       'sellingPrice': finalSellPrice,
       'shopId': shopId,
-      'branchId': effectiveBranchId,
+      // Preserve the product row's own branch (never repoint it at the restock
+      // branch); it is only carried for the outbox payload.
+      'branchId':
+          productBranchId.isNotEmpty ? productBranchId : effectiveBranchId,
       'lastUpdated': now2,
     };
+    // syncStock:false — product_stocks already holds the ACTIVE quantity written
+    // above; letting update() mirror products.quantity would make expired stock
+    // sellable again.
     await _local.update(
       'products',
       itemId,
       productsUpdate,
       queueSync: queueDerivedSync,
+      syncStock: false,
     );
 
     return {
       'quantity': totalStock,
-      'expiry': closestActiveExpiry?.toIso8601String(),
+      'expiry': closestOpenExpiry?.toIso8601String(),
       'buyingPrice': finalBuyPrice,
       'sellingPrice': finalSellPrice,
     };
@@ -827,6 +1080,9 @@ class InventoryRepository {
         'itemId': itemId,
         'itemName': itemName,
         'quantity': saleQty,
+        // The disposition travels with the refund so the server never restocks
+        // an item the user marked as disposed/damaged (financial refund only).
+        'returnToInventory': returnToInventory,
       });
 
       // ── Step 2: Stock restoration (restores directly to original batch allocations) ─
@@ -1021,9 +1277,11 @@ class InventoryRepository {
     if (saleData['itemName'] == null ||
         saleData['itemName'].toString().trim().isEmpty ||
         saleData['itemName'] == 'Unknown Item') {
-      final p = await _local
-          .query('products', where: 'id = ?', whereArgs: [itemId], limit: 1);
-      if (p.isNotEmpty && p.first['name'] != null && p.first['name'].toString().trim().isNotEmpty) {
+      final p = await _local.query('products',
+          where: 'id = ?', whereArgs: [itemId], limit: 1);
+      if (p.isNotEmpty &&
+          p.first['name'] != null &&
+          p.first['name'].toString().trim().isNotEmpty) {
         saleData['itemName'] = p.first['name'];
       }
     }
@@ -1374,7 +1632,9 @@ class InventoryRepository {
     if (t.startsWith('{') || t.startsWith('[') || t.startsWith('Instance of')) {
       return true;
     }
-    if (RegExp(r'^(product_)?[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$').hasMatch(t)) {
+    if (RegExp(
+            r'^(product_)?[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$')
+        .hasMatch(t)) {
       return true;
     }
     if (RegExp(r'^(prod-)?[0-9a-fA-F-]{20,}$').hasMatch(t)) {
@@ -1419,12 +1679,13 @@ class InventoryRepository {
       resolvedName = 'Unknown product';
     }
 
-    final barcodePart = (barcode != null && barcode.isNotEmpty) ? ' | Barcode: $barcode' : '';
-    final auditLabel = 'Deleted product: $resolvedName | ID: $productId$barcodePart | Action: Deleted';
+    final barcodePart =
+        (barcode != null && barcode.isNotEmpty) ? ' | Barcode: $barcode' : '';
+    final auditLabel =
+        'Deleted product: $resolvedName | ID: $productId$barcodePart | Action: Deleted';
 
     await _local.delete('products', productId);
-    await recordAuditLog(user.shopId, user.username, 'DELETE_ITEM',
-        auditLabel,
+    await recordAuditLog(user.shopId, user.username, 'DELETE_ITEM', auditLabel,
         branchId: user.branchId);
   }
 
@@ -1604,17 +1865,25 @@ class InventoryRepository {
         final srcBatchId = b['id'].toString();
         final destBatchId = '${srcBatchId}@$toBranchId';
 
-        final existingDestBatch = await _local.query('batches',
-            where:
-                'id = ? OR (shop_id = ? AND item_id = ? AND branch_id = ? AND (id = ? OR id = ?))',
-            whereArgs: [
-              destBatchId,
-              admin.shopId,
-              itemId,
-              toBranchId,
-              destBatchId,
-              srcBatchId
-            ]);
+        // Query Drift directly: the dynamic wrapper always treats whereArgs[0]
+        // as shopId, so the old id-first lookup matched nothing and every
+        // repeat transfer overwrote the destination batch instead of adding to
+        // it.
+        final destDb = DatabaseService().db;
+        final destRows = await (destDb.select(destDb.batches)
+              ..where((t) =>
+                  t.itemId.equals(itemId) &
+                  t.branchId.equals(toBranchId) &
+                  t.id.isIn([destBatchId, srcBatchId])))
+            .get();
+        final existingDestBatch = destRows
+            .map((r) => <String, dynamic>{
+                  'id': r.id,
+                  'quantity': r.quantity,
+                  'buyingPrice': r.buyingPrice,
+                  'sellingPrice': r.sellingPrice,
+                })
+            .toList();
 
         if (existingDestBatch.isNotEmpty) {
           final db = existingDestBatch.first;

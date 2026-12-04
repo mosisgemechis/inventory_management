@@ -825,3 +825,18 @@ DateTime? parseDT(dynamic timestamp) {
   return dt?.toLocal();
 }
 
+/// Whole calendar days between today and [expiry] (0 = expires today,
+/// negative = already expired).
+///
+/// Expiry is a date, not an instant. Comparing timestamps made stock that
+/// expired yesterday round to "0 days left" (a negative sub-day duration
+/// truncates to 0) while the stock ledger already treated it as expired, and
+/// it hid stock that expires today from the POS.
+int expiryDaysLeft(DateTime expiry, {DateTime? now}) {
+  final local = expiry.toLocal();
+  final ref = (now ?? DateTime.now()).toLocal();
+  return DateTime.utc(local.year, local.month, local.day)
+      .difference(DateTime.utc(ref.year, ref.month, ref.day))
+      .inDays;
+}
+

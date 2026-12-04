@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
 
+import '../utils/user_messages.dart';
+
 import '../constants/colors.dart';
 import '../services/auth_service.dart';
 import 'ownership_dialogs.dart';
@@ -35,7 +37,7 @@ class _DeleteAccountDialogState extends State<DeleteAccountDialog> {
   }
 
   String _clean(Object e) =>
-      e.toString().replaceFirst('Exception: ', '').trim();
+      describeError(e).oneLine;
 
   Future<void> _verifyWithGoogle() async {
     setState(() {

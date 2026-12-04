@@ -1,17 +1,51 @@
 import 'package:flutter/material.dart';
 
+/// A blocking loading indicator shown above the whole app.
+///
+/// This is an [OverlayEntry] rather than a dialog route on purpose: hiding it
+/// removes exactly the entry that was inserted, so it can never pop the page or
+/// dialog beneath it (which previously left Android on a blank black screen
+/// when checkout finished).
 class LoadingOverlay {
-  static bool _isVisible = false;
+  static OverlayEntry? _entry;
+
+  static bool get isVisible => _entry != null;
 
   static void show(BuildContext context) {
-    if (_isVisible) return;
-    _isVisible = true;
-    showDialog(
-      context: context,
-      barrierDismissible: false,
-      builder: (context) => PopScope(
-        canPop: false,
-        child: Center(
+    if (_entry != null) return;
+    final overlay = Overlay.maybeOf(context, rootOverlay: true);
+    if (overlay == null) return;
+    final entry = OverlayEntry(builder: (_) => const _LoadingOverlayView());
+    _entry = entry;
+    overlay.insert(entry);
+  }
+
+  static void hide(BuildContext context) {
+    final entry = _entry;
+    _entry = null;
+    if (entry == null) return;
+    try {
+      entry.remove();
+    } catch (e) {
+      debugPrint('LoadingOverlay hide error: $e');
+    }
+    try {
+      entry.dispose();
+    } catch (_) {
+      // Already disposed by the framework.
+    }
+  }
+}
+
+class _LoadingOverlayView extends StatelessWidget {
+  const _LoadingOverlayView();
+
+  @override
+  Widget build(BuildContext context) {
+    return Stack(
+      children: [
+        const ModalBarrier(dismissible: false, color: Colors.black26),
+        Center(
           child: Container(
             padding: const EdgeInsets.all(32),
             decoration: BoxDecoration(
@@ -22,21 +56,7 @@ class LoadingOverlay {
             child: const CircularProgressIndicator(color: Colors.blueAccent),
           ),
         ),
-      ),
-    ).then((_) => _isVisible = false);
-  }
-
-  static void hide(BuildContext context) {
-    if (_isVisible) {
-      try {
-        final navigator = Navigator.of(context, rootNavigator: true);
-        if (navigator.canPop()) {
-          navigator.pop();
-        }
-      } catch (e) {
-        debugPrint("LoadingOverlay hide error: $e");
-      }
-      _isVisible = false;
-    }
+      ],
+    );
   }
 }

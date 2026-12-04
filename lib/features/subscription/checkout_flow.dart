@@ -1,4 +1,6 @@
 import 'package:flutter/material.dart';
+
+import '../../core/utils/user_messages.dart';
 import 'package:flutter/services.dart';
 import 'package:inventory_manager/core/models/subscription_models.dart';
 import 'package:inventory_manager/core/utils/currency_formatter.dart';
@@ -152,7 +154,7 @@ class _CheckoutFlowState extends State<CheckoutFlow> {
       setState(() {
         _processing = false;
         _step = 1;
-        _error = e.toString().replaceFirst('Exception: ', '');
+        _error = describeError(e).oneLine;
       });
     }
   }

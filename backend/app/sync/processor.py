@@ -28,6 +28,8 @@ from app.schemas.sync import SyncEventsRequest
 
 from app.services.auth_service import hash_password, revoke_all_user_tokens
 
+from app.services import entitlements
+
 
 
 def _normalize_product_name(name: Optional[str]) -> str:
@@ -418,6 +420,38 @@ def process_sync_events(
 
 
 
+        # 1b. Authoritative entitlement enforcement. The subscriptions table is
+
+        # the source of truth, so an expired plan (or a tampered local cache)
+
+        # cannot unlock server-side writes.
+
+        try:
+
+            entitlement_error = entitlements.rejection_reason(
+
+                db, biz_id, event_type, entity_type, payload
+
+            )
+
+        except Exception as ent_err:
+
+            db.rollback()
+
+            entitlement_error = None
+
+            print(f"[ENTITLEMENT CHECK] non-fatal error: {ent_err}")
+
+        if entitlement_error:
+
+            print(f"[SYNC EVENT REJECTED] event_id={event_id} reason={entitlement_error}")
+
+            rejected.append({"id": event_id, "reason": entitlement_error})
+
+            continue
+
+
+
         try:
 
             # 2. Idempotency Check
@@ -426,9 +460,27 @@ def process_sync_events(
 
             if existing:
 
-                if existing.sync_status in ("SYNCED", "CONFLICT"):
+                if existing.sync_status == "SYNCED":
 
                     synced_ids.append(event_id)
+
+                elif existing.sync_status == "CONFLICT":
+
+                    # A previously rejected event must never be reported as
+
+                    # synchronized: the client would mark the local row synced
+
+                    # and silently drop the conflict.
+
+                    rejected.append({
+
+                        "id": event_id,
+
+                        "reason": existing.last_error or "previously_rejected",
+
+                    })
+
+                    continue
 
                 else:
 
@@ -1598,11 +1650,17 @@ def _apply_entity_mutation(
 
         if "sellingPrice" in payload or "selling_price" in payload or "price" in payload:
 
-            prod.price = float(payload.get("sellingPrice") or payload.get("selling_price") or payload.get("price") or 0.0)
+            incoming_price = float(payload.get("sellingPrice") or payload.get("selling_price") or payload.get("price") or 0.0)
+            # Zero-price guard: never wipe a real price with a blank/0 restock value.
+            if incoming_price > 0 or not prod.price:
+                prod.price = incoming_price
 
         if "buyingPrice" in payload or "buying_price" in payload or "costPrice" in payload or "cost_price" in payload:
 
-            prod.cost_price = float(payload.get("buyingPrice") or payload.get("buying_price") or payload.get("costPrice") or payload.get("cost_price") or 0.0)
+            incoming_cost = float(payload.get("buyingPrice") or payload.get("buying_price") or payload.get("costPrice") or payload.get("cost_price") or 0.0)
+            # Zero-price guard for cost too.
+            if incoming_cost > 0 or not prod.cost_price:
+                prod.cost_price = incoming_cost
 
         if "quantity" in payload or "stockQuantity" in payload or "stock_quantity" in payload:
 
@@ -2066,9 +2124,12 @@ def _apply_entity_mutation(
 
             if item_id: batch.item_id = item_id
 
-            batch.buying_price = buy_p
+            # Zero-price guard: a restock without a cost keeps the batch cost.
+            if buy_p > 0 or not batch.buying_price:
+                batch.buying_price = buy_p
 
-            if sell_p is not None: batch.selling_price = sell_p
+            if sell_p is not None and (sell_p > 0 or not batch.selling_price):
+                batch.selling_price = sell_p
 
             if exp_dt is not None: batch.expiry_date = exp_dt
 
@@ -2139,6 +2200,21 @@ def _apply_entity_mutation(
             or payload.get("action") == "REFUND"
             or (sale is not None and incoming_refund_val > (sale.refunded_quantity or 0.0))
         )
+        # A refunded item that was disposed / damaged must NOT go back on the
+        # shelf: only the money moves. The client sends the disposition with the
+        # refund; without this every refund silently restocked the product.
+        _raw_returns = payload.get("returnToInventory")
+        if _raw_returns is None:
+            _raw_returns = payload.get("return_to_inventory")
+        if _raw_returns is None:
+            _raw_returns = str(payload.get("disposition") or "").lower() not in (
+                "disposed",
+                "damaged",
+                "discarded",
+                "scrapped",
+            )
+        returns_to_stock = bool(_raw_returns)
+
         if is_refund_op:
             if sale:
                 already_refunded = sale.refunded_quantity or 0.0
@@ -2163,6 +2239,10 @@ def _apply_entity_mutation(
                     sale.refunded_quantity = already_refunded + allowed_refund
                     sale.version += 1
                     sale.updated_at = now
+
+                    if not returns_to_stock:
+                        print(f"[REFUND SYNC] Disposed refund of {allowed_refund} for sale {sale.id}: stock left untouched.")
+                        return
 
                     # 1. Restore product stock additively
                     prod = db.query(ProductModel).filter(ProductModel.id == sale.item_id, ProductModel.business_id == business_id).first()

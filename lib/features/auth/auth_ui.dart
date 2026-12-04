@@ -193,7 +193,8 @@ class AuthShell extends StatelessWidget {
               child: LayoutBuilder(
                 builder: (context, constraints) {
                   return SingleChildScrollView(
-                    padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 28),
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 20, vertical: 28),
                     child: ConstrainedBox(
                       constraints: BoxConstraints(
                         minHeight: math.max(0, constraints.maxHeight - 56),
@@ -286,7 +287,8 @@ class _AuthBackdropPainter extends CustomPainter {
     );
     _dotGrid(
       canvas,
-      Rect.fromLTWH(size.width * 0.74, size.height * 0.60, size.width * 0.26, size.height * 0.40),
+      Rect.fromLTWH(size.width * 0.74, size.height * 0.60, size.width * 0.26,
+          size.height * 0.40),
       dotColor,
       20,
     );
@@ -377,7 +379,9 @@ class AuthLogo extends StatelessWidget {
           fit: BoxFit.cover,
           filterQuality: FilterQuality.high,
           errorBuilder: (context, error, stackTrace) => Container(
-            color: palette.isDark ? const Color(0xFFF2F7FF) : const Color(0xFFEFF5FF),
+            color: palette.isDark
+                ? const Color(0xFFF2F7FF)
+                : const Color(0xFFEFF5FF),
             alignment: Alignment.center,
             child: Icon(
               Icons.inventory_2_rounded,
@@ -488,7 +492,8 @@ class ThemeToggleButton extends StatelessWidget {
               onTap: () => service.toggleTheme(!isDark),
               child: AnimatedContainer(
                 duration: const Duration(milliseconds: 220),
-                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
                 decoration: BoxDecoration(
                   color: isDark
                       ? Colors.white.withValues(alpha: 0.04)
@@ -510,12 +515,16 @@ class ThemeToggleButton extends StatelessWidget {
                     const SizedBox(width: 8),
                     AnimatedSwitcher(
                       duration: const Duration(milliseconds: 320),
-                      transitionBuilder: (child, animation) => RotationTransition(
-                        turns: Tween<double>(begin: 0.75, end: 1).animate(animation),
+                      transitionBuilder: (child, animation) =>
+                          RotationTransition(
+                        turns: Tween<double>(begin: 0.75, end: 1)
+                            .animate(animation),
                         child: FadeTransition(opacity: animation, child: child),
                       ),
                       child: Icon(
-                        isDark ? Icons.light_mode_rounded : Icons.dark_mode_rounded,
+                        isDark
+                            ? Icons.light_mode_rounded
+                            : Icons.dark_mode_rounded,
                         key: ValueKey<bool>(isDark),
                         size: 15,
                         color: palette.accent,
@@ -573,6 +582,8 @@ class AuthTextField extends StatefulWidget {
     this.onSubmitted,
     this.autofillHints,
     this.enabled = true,
+    this.errorText,
+    this.maxLength,
   });
 
   final TextEditingController controller;
@@ -585,6 +596,12 @@ class AuthTextField extends StatefulWidget {
   final ValueChanged<String>? onSubmitted;
   final Iterable<String>? autofillHints;
   final bool enabled;
+
+  /// Field-level validation message shown under the field; null hides it.
+  final String? errorText;
+
+  /// Caps the number of characters accepted (used by the 6-digit OTP field).
+  final int? maxLength;
 
   @override
   State<AuthTextField> createState() => _AuthTextFieldState();
@@ -617,98 +634,131 @@ class _AuthTextFieldState extends State<AuthTextField> {
   @override
   Widget build(BuildContext context) {
     final palette = AuthPalette.of(context);
-    final borderColor = _focused
-        ? palette.accent
-        : (_hovered ? palette.accent.withValues(alpha: 0.45) : palette.fieldBorder);
+    final hasError = widget.errorText != null;
+    final borderColor = hasError
+        ? palette.danger
+        : (_focused
+            ? palette.accent
+            : (_hovered
+                ? palette.accent.withValues(alpha: 0.45)
+                : palette.fieldBorder));
 
-    return MouseRegion(
-      cursor: SystemMouseCursors.text,
-      onEnter: (_) => setState(() => _hovered = true),
-      onExit: (_) => setState(() => _hovered = false),
-      child: AnimatedContainer(
-        duration: const Duration(milliseconds: 180),
-        curve: Curves.easeOut,
-        height: 56,
-        padding: const EdgeInsets.symmetric(horizontal: 14),
-        decoration: BoxDecoration(
-          color: palette.field,
-          borderRadius: BorderRadius.circular(14),
-          border: Border.all(color: borderColor, width: _focused ? 1.5 : 1),
-          boxShadow: _focused
-              ? [
-                  BoxShadow(
-                    color: palette.accent.withValues(alpha: palette.isDark ? 0.22 : 0.14),
-                    blurRadius: 18,
-                    spreadRadius: 1,
-                  ),
-                ]
-              : const [],
-        ),
-        child: Row(
-          children: [
-            AnimatedContainer(
-              duration: const Duration(milliseconds: 180),
-              child: Icon(
-                widget.icon,
-                size: 19,
-                color: _focused ? palette.accent : palette.muted,
-              ),
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        MouseRegion(
+          cursor: SystemMouseCursors.text,
+          onEnter: (_) => setState(() => _hovered = true),
+          onExit: (_) => setState(() => _hovered = false),
+          child: AnimatedContainer(
+            duration: const Duration(milliseconds: 180),
+            curve: Curves.easeOut,
+            height: 56,
+            padding: const EdgeInsets.symmetric(horizontal: 14),
+            decoration: BoxDecoration(
+              color: palette.field,
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(color: borderColor, width: _focused ? 1.5 : 1),
+              boxShadow: _focused
+                  ? [
+                      BoxShadow(
+                        color: palette.accent
+                            .withValues(alpha: palette.isDark ? 0.22 : 0.14),
+                        blurRadius: 18,
+                        spreadRadius: 1,
+                      ),
+                    ]
+                  : const [],
             ),
-            const SizedBox(width: 12),
-            Expanded(
-              child: TextField(
-                controller: widget.controller,
-                focusNode: _focusNode,
-                enabled: widget.enabled,
-                obscureText: widget.obscure,
-                keyboardType: widget.keyboardType,
-                textInputAction: widget.textInputAction,
-                onSubmitted: widget.onSubmitted,
-                autofillHints: widget.autofillHints,
-                cursorColor: palette.accent,
-                cursorWidth: 1.6,
-                style: TextStyle(
-                  fontSize: 14.5,
-                  fontWeight: FontWeight.w500,
-                  color: palette.title,
-                ),
-                decoration: InputDecoration(
-                  isDense: true,
-                  border: InputBorder.none,
-                  enabledBorder: InputBorder.none,
-                  focusedBorder: InputBorder.none,
-                  hintText: widget.hint,
-                  hintStyle: TextStyle(
-                    fontSize: 14.5,
-                    fontWeight: FontWeight.w400,
-                    color: palette.muted,
-                  ),
-                  contentPadding: EdgeInsets.zero,
-                ),
-              ),
-            ),
-            if (widget.onToggleObscure != null)
-              IconButton(
-                onPressed: widget.onToggleObscure,
-                padding: EdgeInsets.zero,
-                splashRadius: 18,
-                constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
-                tooltip: widget.obscure ? 'Show password' : 'Hide password',
-                icon: AnimatedSwitcher(
-                  duration: const Duration(milliseconds: 200),
+            child: Row(
+              children: [
+                AnimatedContainer(
+                  duration: const Duration(milliseconds: 180),
                   child: Icon(
-                    widget.obscure
-                        ? Icons.visibility_off_outlined
-                        : Icons.visibility_outlined,
-                    key: ValueKey<bool>(widget.obscure),
+                    widget.icon,
                     size: 19,
-                    color: palette.muted,
+                    color: _focused ? palette.accent : palette.muted,
                   ),
                 ),
-              ),
-          ],
+                const SizedBox(width: 12),
+                Expanded(
+                  child: TextField(
+                    controller: widget.controller,
+                    focusNode: _focusNode,
+                    enabled: widget.enabled,
+                    obscureText: widget.obscure,
+                    keyboardType: widget.keyboardType,
+                    textInputAction: widget.textInputAction,
+                    onSubmitted: widget.onSubmitted,
+                    autofillHints: widget.autofillHints,
+                    maxLength: widget.maxLength,
+                    buildCounter: widget.maxLength == null
+                        ? null
+                        : (_,
+                                {required currentLength,
+                                required isFocused,
+                                required maxLength}) =>
+                            null,
+                    cursorColor: palette.accent,
+                    cursorWidth: 1.6,
+                    style: TextStyle(
+                      fontSize: 14.5,
+                      fontWeight: FontWeight.w500,
+                      color: palette.title,
+                    ),
+                    decoration: InputDecoration(
+                      isDense: true,
+                      border: InputBorder.none,
+                      enabledBorder: InputBorder.none,
+                      focusedBorder: InputBorder.none,
+                      hintText: widget.hint,
+                      hintStyle: TextStyle(
+                        fontSize: 14.5,
+                        fontWeight: FontWeight.w400,
+                        color: palette.muted,
+                      ),
+                      contentPadding: EdgeInsets.zero,
+                    ),
+                  ),
+                ),
+                if (widget.onToggleObscure != null)
+                  IconButton(
+                    onPressed: widget.onToggleObscure,
+                    padding: EdgeInsets.zero,
+                    splashRadius: 18,
+                    constraints:
+                        const BoxConstraints(minWidth: 32, minHeight: 32),
+                    tooltip: widget.obscure ? 'Show password' : 'Hide password',
+                    icon: AnimatedSwitcher(
+                      duration: const Duration(milliseconds: 200),
+                      child: Icon(
+                        widget.obscure
+                            ? Icons.visibility_off_outlined
+                            : Icons.visibility_outlined,
+                        key: ValueKey<bool>(widget.obscure),
+                        size: 19,
+                        color: palette.muted,
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
         ),
-      ),
+        if (widget.errorText != null)
+          Padding(
+            padding: const EdgeInsets.only(top: 6, left: 14),
+            child: Text(
+              widget.errorText!,
+              style: TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w500,
+                color: palette.danger,
+              ),
+            ),
+          ),
+      ],
     );
   }
 }
@@ -914,7 +964,9 @@ class _AuthSecondaryButtonState extends State<AuthSecondaryButton> {
             color: _hovered ? palette.accentSoft : Colors.transparent,
             borderRadius: BorderRadius.circular(14),
             border: Border.all(
-              color: _hovered ? palette.accent.withValues(alpha: 0.5) : palette.fieldBorder,
+              color: _hovered
+                  ? palette.accent.withValues(alpha: 0.5)
+                  : palette.fieldBorder,
             ),
           ),
           child: Text(
@@ -1076,7 +1128,8 @@ class _AuthLinkState extends State<AuthLink> {
             fontWeight: widget.fontWeight,
             height: 1.35,
             color: _hovered ? color.withValues(alpha: 0.78) : color,
-            decoration: _hovered ? TextDecoration.underline : TextDecoration.none,
+            decoration:
+                _hovered ? TextDecoration.underline : TextDecoration.none,
             decorationColor: color.withValues(alpha: 0.5),
           ),
           child: Text(widget.label),
@@ -1094,31 +1147,41 @@ class AuthErrorBanner extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final palette = AuthPalette.of(context);
-    return Container(
-      width: double.infinity,
-      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-      decoration: BoxDecoration(
-        color: palette.danger.withValues(alpha: palette.isDark ? 0.12 : 0.07),
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: palette.danger.withValues(alpha: 0.35)),
-      ),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Icon(Icons.error_outline_rounded, size: 17, color: palette.danger),
-          const SizedBox(width: 10),
-          Expanded(
-            child: Text(
-              message,
-              style: TextStyle(
-                fontSize: 12.5,
-                height: 1.35,
-                fontWeight: FontWeight.w500,
-                color: palette.danger,
+    // Errors are announced by screen readers as they appear (live region)
+    // instead of only being shown in red, and the decorative icon is kept out
+    // of the accessibility tree.
+    return Semantics(
+      liveRegion: true,
+      container: true,
+      child: Container(
+        width: double.infinity,
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+        decoration: BoxDecoration(
+          color: palette.danger.withValues(alpha: palette.isDark ? 0.12 : 0.07),
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: palette.danger.withValues(alpha: 0.35)),
+        ),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            ExcludeSemantics(
+              child: Icon(Icons.error_outline_rounded,
+                  size: 17, color: palette.danger),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Text(
+                message,
+                style: TextStyle(
+                  fontSize: 12.5,
+                  height: 1.35,
+                  fontWeight: FontWeight.w500,
+                  color: palette.danger,
+                ),
               ),
             ),
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }
@@ -1186,7 +1249,9 @@ class _AuthIconButtonState extends State<AuthIconButton> {
             color: _hovered ? palette.accentSoft : Colors.transparent,
             borderRadius: BorderRadius.circular(99),
             border: Border.all(
-              color: _hovered ? palette.accent.withValues(alpha: 0.5) : palette.cardBorder,
+              color: _hovered
+                  ? palette.accent.withValues(alpha: 0.5)
+                  : palette.cardBorder,
             ),
           ),
           child: Icon(
@@ -1218,7 +1283,8 @@ class AuthStepProgress extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final palette = AuthPalette.of(context);
-    final label = labels != null && step < labels!.length ? labels![step] : null;
+    final label =
+        labels != null && step < labels!.length ? labels![step] : null;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [

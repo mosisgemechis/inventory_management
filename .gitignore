@@ -241,3 +241,15 @@ repo_dup_matches.txt
 find_*.py
 backend/pytest_out.txt
 backend/report_b64.txt
+
+# Marketing video / TTS scratch artifacts (large, regenerable)
+kokoro_models/
+videos/
+temp_tts/
+*.mp4
+*.wav
+*.mp3
+*_frame.png
+narration_timing.json
+word_timings.json
+test_subs.vtt

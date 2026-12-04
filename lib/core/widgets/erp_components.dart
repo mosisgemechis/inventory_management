@@ -3,13 +3,16 @@ import 'package:provider/provider.dart';
 import '../services/theme_service.dart';
 import 'dart:ui';
 import '../constants/colors.dart';
+import '../theme/app_motion.dart';
+import 'interactive.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:shimmer/shimmer.dart';
 
 export 'package:flutter/material.dart';
 
 extension StringCasingExtension on String {
-  String toTitleCase() => isNotEmpty ? (this[0].toUpperCase() + substring(1)) : this;
+  String toTitleCase() =>
+      isNotEmpty ? (this[0].toUpperCase() + substring(1)) : this;
 }
 
 class EnterpriseToken extends StatelessWidget {
@@ -109,7 +112,8 @@ class ERPSidebar extends StatelessWidget {
                         color: AppColors.secondary,
                         borderRadius: BorderRadius.circular(10),
                       ),
-                      child: const Icon(Icons.inventory, color: Colors.white, size: 22),
+                      child: const Icon(Icons.inventory,
+                          color: Colors.white, size: 22),
                     ),
                   ),
                 ),
@@ -160,43 +164,67 @@ class ERPSidebar extends StatelessWidget {
                     0xFF9CA3AF); // Force light gray for dark sidebar
                 return Padding(
                   padding: const EdgeInsets.only(bottom: 4),
-                  child: InkWell(
-                    onTap: () => onItemSelected(index),
-                    borderRadius: BorderRadius.circular(10),
-                    child: AnimatedContainer(
-                      duration: const Duration(milliseconds: 200),
-                      padding: const EdgeInsets.symmetric(
-                          horizontal: 14, vertical: 11),
-                      decoration: BoxDecoration(
-                        color: isSelected
-                            ? AppColors.secondary.withOpacity(0.15)
-                            : Colors.transparent,
+                  // Selected state is announced (not just coloured) and the
+                  // whole row gets a hover highlight, a visible focus state and
+                  // a tooltip naming the destination.
+                  child: Semantics(
+                    container: true,
+                    button: true,
+                    selected: isSelected,
+                    label: item.label,
+                    excludeSemantics: true,
+                    child: Tooltip(
+                      message: 'Open ${item.label}',
+                      waitDuration: kTooltipWait,
+                      child: InkWell(
+                        onTap: () => onItemSelected(index),
                         borderRadius: BorderRadius.circular(10),
-                        border: isSelected
-                            ? Border.all(
-                                color: AppColors.secondary.withOpacity(0.3),
-                                width: 1)
-                            : null,
-                      ),
-                      child: Row(
-                        children: [
-                          Icon(
-                            item.icon,
-                            color: isSelected ? activeColor : inactiveColor,
-                            size: 20,
+                        hoverColor: Colors.white.withValues(alpha: 0.06),
+                        focusColor: AppColors.secondary.withValues(alpha: 0.30),
+                        child: AnimatedContainer(
+                          duration: AppMotion.resolve(context, AppMotion.base),
+                          constraints:
+                              const BoxConstraints(minHeight: kMinTouchTarget),
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 14, vertical: 11),
+                          decoration: BoxDecoration(
+                            color: isSelected
+                                ? AppColors.secondary.withOpacity(0.15)
+                                : Colors.transparent,
+                            borderRadius: BorderRadius.circular(10),
+                            border: isSelected
+                                ? Border.all(
+                                    color: AppColors.secondary.withOpacity(0.3),
+                                    width: 1)
+                                : null,
                           ),
-                          const SizedBox(width: 12),
-                          Text(
-                            item.label,
-                            style: TextStyle(
-                              color: isSelected ? activeColor : inactiveColor,
-                              fontWeight: isSelected
-                                  ? FontWeight.bold
-                                  : FontWeight.w500,
-                              fontSize: 14,
-                            ),
+                          child: Row(
+                            children: [
+                              Icon(
+                                item.icon,
+                                color: isSelected ? activeColor : inactiveColor,
+                                size: 20,
+                              ),
+                              const SizedBox(width: 12),
+                              Expanded(
+                                child: Text(
+                                  item.label,
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    color: isSelected
+                                        ? activeColor
+                                        : inactiveColor,
+                                    fontWeight: isSelected
+                                        ? FontWeight.bold
+                                        : FontWeight.w500,
+                                    fontSize: 14,
+                                  ),
+                                ),
+                              ),
+                            ],
                           ),
-                        ],
+                        ),
                       ),
                     ),
                   ),
@@ -213,7 +241,7 @@ class ERPSidebar extends StatelessWidget {
               final toggleBg =
                   Colors.white.withOpacity(0.05); // Always dark translucent
               return Container(
-                padding: const EdgeInsets.all(4),
+                padding: const EdgeInsets.all(3),
                 decoration: BoxDecoration(
                   color: toggleBg,
                   borderRadius: BorderRadius.circular(12),
@@ -259,32 +287,59 @@ class _ThemeToggleItem extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Expanded(
-      child: InkWell(
-        onTap: onTap,
-        borderRadius: BorderRadius.circular(10),
-        child: Container(
-          padding: const EdgeInsets.symmetric(vertical: 8),
-          decoration: BoxDecoration(
-            color:
-                isActive ? Colors.white.withOpacity(0.15) : Colors.transparent,
+      child: Semantics(
+        button: true,
+        selected: isActive,
+        label: '$label theme',
+        excludeSemantics: true,
+        child: Tooltip(
+          message: isActive
+              ? '$label theme is active'
+              : 'Switch the app to the $label theme',
+          waitDuration: kTooltipWait,
+          child: InkWell(
+            onTap: onTap,
             borderRadius: BorderRadius.circular(10),
-          ),
-          child: Row(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              Icon(icon,
-                  size: 16,
-                  color:
-                      isActive ? Colors.white : Colors.white.withOpacity(0.4)),
-              const SizedBox(width: 8),
-              Text(label,
-                  style: TextStyle(
-                      fontSize: 12,
-                      color: isActive
-                          ? Colors.white
-                          : Colors.white.withOpacity(0.4),
-                      fontWeight: FontWeight.bold)),
-            ],
+            hoverColor: Colors.white.withValues(alpha: 0.08),
+            focusColor: Colors.white.withValues(alpha: 0.22),
+            child: Container(
+              // A full 48px touch target wraps a compact 36px pill, so the
+              // footer stays visually short without shrinking the tap area.
+              constraints: const BoxConstraints(minHeight: 48),
+              alignment: Alignment.center,
+              child: Container(
+                constraints: const BoxConstraints(minHeight: 36),
+                padding: const EdgeInsets.symmetric(vertical: 5),
+                decoration: BoxDecoration(
+                  color: isActive
+                      ? Colors.white.withOpacity(0.15)
+                      : Colors.transparent,
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    Icon(icon,
+                        size: 15,
+                        color: isActive
+                            ? Colors.white
+                            : Colors.white.withOpacity(0.4)),
+                    const SizedBox(width: 8),
+                    Flexible(
+                      child: Text(label,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                              fontSize: 12,
+                              color: isActive
+                                  ? Colors.white
+                                  : Colors.white.withOpacity(0.4),
+                              fontWeight: FontWeight.bold)),
+                    ),
+                  ],
+                ),
+              ),
+            ),
           ),
         ),
       ),
@@ -407,28 +462,40 @@ class _BuildStatChange extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-      decoration: BoxDecoration(
-        color: (isPositive ? AppColors.success : AppColors.danger)
-            .withOpacity(0.1),
-        borderRadius: BorderRadius.circular(20),
-      ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Icon(isPositive ? Icons.trending_up : Icons.trending_down,
-              color: isPositive ? AppColors.success : AppColors.danger,
-              size: 12),
-          const SizedBox(width: 4),
-          Text(
-            change,
-            style: TextStyle(
-                color: isPositive ? AppColors.success : AppColors.danger,
-                fontSize: 11,
-                fontWeight: FontWeight.bold),
+    // A bare "+4.2%" is meaningless to a shop owner and to a screen reader, and
+    // green/red alone is not an accessible signal. Name the movement and read
+    // it out as a sentence.
+    final direction = isPositive ? 'increase' : 'decrease';
+    final description = '$direction of $change versus the previous period';
+    return Tooltip(
+      message: description,
+      child: Semantics(
+        label: description,
+        excludeSemantics: true,
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+          decoration: BoxDecoration(
+            color: (isPositive ? AppColors.success : AppColors.danger)
+                .withOpacity(0.1),
+            borderRadius: BorderRadius.circular(20),
           ),
-        ],
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(isPositive ? Icons.trending_up : Icons.trending_down,
+                  color: isPositive ? AppColors.success : AppColors.danger,
+                  size: 12),
+              const SizedBox(width: 4),
+              Text(
+                change,
+                style: TextStyle(
+                    color: isPositive ? AppColors.success : AppColors.danger,
+                    fontSize: 11,
+                    fontWeight: FontWeight.bold),
+              ),
+            ],
+          ),
+        ),
       ),
     );
   }
@@ -495,13 +562,15 @@ class DashboardCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final h = height ?? 380.0;
-    
+
     return Container(
       height: h,
       decoration: BoxDecoration(
         color: Theme.of(context).colorScheme.surface,
         borderRadius: BorderRadius.circular(20),
-        border: isDark ? null : Border.all(color: const Color(0xFFE2E8F0), width: 1),
+        border: isDark
+            ? null
+            : Border.all(color: const Color(0xFFE2E8F0), width: 1),
         boxShadow: isDark
             ? null
             : [
@@ -522,7 +591,8 @@ class DashboardCard extends StatelessWidget {
               children: [
                 Text(
                   title,
-                  style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 18),
+                  style: const TextStyle(
+                      fontWeight: FontWeight.bold, fontSize: 18),
                 ),
                 if (trailing != null) trailing!,
               ],

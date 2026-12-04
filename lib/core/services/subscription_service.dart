@@ -7,6 +7,7 @@ import 'identity_service.dart';
 import 'sync/api_auth_client.dart';
 import 'sync/connection_service.dart';
 import 'subscription_change.dart';
+import 'subscription_sync_policy.dart';
 
 class SubscriptionService extends ChangeNotifier {
   static final SubscriptionService _instance = SubscriptionService._internal();
@@ -59,8 +60,16 @@ class SubscriptionService extends ChangeNotifier {
   /// reconciles with the backend. Safe to call more than once.
   Future<void> initialize(String shopId) async {
     if (_isInitializing) return;
-    if (_current != null && _shopId == shopId) {
-      _isReady = true;
+    if (_shopId != null && _shopId != shopId) {
+      // A different shop on the same install must never inherit the old plan.
+      _current = null;
+      _pendingChange = null;
+      _isReady = false;
+    }
+    if (_current != null && _shopId == shopId && _isReady) {
+      // Already loaded. Still reconcile with the backend so a long-running or
+      // restarted session never displays outdated plan data.
+      await _syncWithServer(shopId);
       _startExpirationTimer();
       return;
     }
@@ -70,15 +79,23 @@ class SubscriptionService extends ChangeNotifier {
     notifyListeners();
     try {
       await _loadSubscription(shopId);
+      await _loadPendingChange(shopId);
+      await _applyDuePendingChange(shopId);
 
+      // 1. Reconcile with the authoritative backend record (or seed the backend
+      // from this device when the shop has no record yet).
+      await _syncWithServer(shopId);
+
+      // 2. Only start a trial when neither side knows about a plan.
       if (_current == null) {
         await startTrial(shopId);
+        final trial = _current;
+        if (trial != null) {
+          await _pushRemote(shopId, _remotePayload(trial));
+        }
       } else {
         _startExpirationTimer();
       }
-      await _loadPendingChange(shopId);
-      await _applyDuePendingChange(shopId);
-      await _syncWithServer(shopId);
     } finally {
       _isInitializing = false;
       _isReady = true;
@@ -94,6 +111,11 @@ class SubscriptionService extends ChangeNotifier {
         whereArgs: [shopId]);
     if (results.isNotEmpty) {
       _current = ActiveSubscription.fromMap(results.first);
+      notifyListeners();
+    } else if (_current != null) {
+      // The row was removed (cancellation pulled from the backend). Do not keep
+      // serving the old in-memory plan.
+      _current = null;
       notifyListeners();
     }
   }
@@ -218,6 +240,10 @@ class SubscriptionService extends ChangeNotifier {
     _pendingChange = null;
     await _savePending(shopId);
     notifyListeners();
+    final current = _current;
+    if (current != null) {
+      unawaited(_pushRemote(shopId, _remotePayload(current)));
+    }
   }
 
   Future<void> _savePending(String shopId) async {
@@ -278,7 +304,11 @@ class SubscriptionService extends ChangeNotifier {
     await _savePending(shopId);
     _startExpirationTimer();
     notifyListeners();
-    unawaited(_syncWithServer(shopId));
+    // Explicit plan change: push it now; a failed push is queued and retried.
+    final changed = _current;
+    if (changed != null) {
+      unawaited(_pushRemote(shopId, _remotePayload(changed)));
+    }
   }
 
   Future<void> _assertUsageFits(String shopId, PlanChangeQuote quote) async {
@@ -319,61 +349,178 @@ class SubscriptionService extends ChangeNotifier {
         identityService: IdentityService(_db),
       );
 
+  String _seededKey(String shopId) => 'subscription_server_seeded_$shopId';
+  String _pendingPushKey(String shopId) => 'subscription_push_pending_$shopId';
+
+  /// Sends an explicit, device-authored plan change (upgrade, downgrade,
+  /// add-on change or cancellation). The backend applies it even when the new
+  /// term ends earlier. A failed push is queued and retried by the next pull,
+  /// so offline plan changes still reach the server.
+  Future<bool> _pushRemote(
+      String shopId, Map<String, dynamic> payload) async {
+    try {
+      await _client().saveSubscriptionRemote(payload, replace: true);
+      await _db.saveSetting(_pendingPushKey(shopId), '');
+      await _db.saveSetting(_seededKey(shopId), 'true');
+      return true;
+    } catch (e) {
+      debugPrint('[SUBSCRIPTION SYNC] push failed (queued for retry): $e');
+      try {
+        await _db.saveSetting(_pendingPushKey(shopId), jsonEncode(payload));
+      } catch (_) {}
+      return false;
+    }
+  }
+
+  Future<void> _flushPendingPush(String shopId) async {
+    try {
+      final raw = await _db.getSetting(_pendingPushKey(shopId));
+      if (raw == null || raw.trim().isEmpty) return;
+      final decoded = jsonDecode(raw);
+      if (decoded is Map) {
+        await _pushRemote(shopId, Map<String, dynamic>.from(decoded));
+      }
+    } catch (e) {
+      debugPrint('[SUBSCRIPTION SYNC] pending push flush failed: $e');
+    }
+  }
+
+  /// Pulls the authoritative subscription and updates the local cache.
+  ///
+  /// * Server record present -> always adopted (upgrades, downgrades, add-ons,
+  ///   expiries and cancellations all replace the local copy).
+  /// * Server record missing and never seeded -> this device seeds it once.
+  /// * Server record missing after seeding -> keep the cached non-trial plan
+  ///   (display/offline continuity); only an explicit server answer may
+  ///   downgrade it.
+  /// * Backend unreachable -> cache preserved untouched.
   Future<void> _syncWithServer(String shopId) async {
     if (_isSyncing) return;
     _isSyncing = true;
     notifyListeners();
     try {
+      await _flushPendingPush(shopId);
+
       final client = _client();
       Map<String, dynamic> response;
       try {
         response = await client.getSubscriptionRemote();
       } catch (e) {
-        debugPrint('[SUBSCRIPTION SYNC] pull failed: $e');
+        // Temporary backend unavailability must not corrupt local records.
+        debugPrint('[SUBSCRIPTION SYNC] pull failed (cache preserved): $e');
         return;
       }
 
-      final remote = response['subscription'];
-      final remoteExpiry = remote is Map
-          ? DateTime.tryParse(remote['expiryDate']?.toString() ?? '')
+      final remoteRaw = response['subscription'];
+      final remote = remoteRaw is Map
+          ? Map<String, dynamic>.from(remoteRaw)
           : null;
-      final local = _current;
+      final seeded = (await _db.getSetting(_seededKey(shopId))) == 'true';
 
-      if (remote is Map && (local == null || (remoteExpiry != null && remoteExpiry.isAfter(local.expiryDate)))) {
-        final data = _localRowFromRemote(shopId, Map<String, dynamic>.from(remote));
-        await _db.saveSubscription(data);
-        await _loadSubscription(shopId);
-        _startExpirationTimer();
-        notifyListeners();
+      final decision = decideSubscriptionSync(
+        remotePresent: remote != null,
+        localPresent: _current != null,
+        serverSeeded: seeded,
+      );
+
+      if (decision.pushLocal) {
+        final local = _current;
+        if (local != null) {
+          await _pushRemote(shopId, _remotePayload(local));
+        }
         return;
       }
 
-      final remotePending = _pendingFromRemote(remote);
-      if (remotePending != null &&
-          (_pendingChange == null ||
-              remotePending.effectiveDate
-                  .isAfter(_pendingChange!.effectiveDate))) {
-        _pendingChange = remotePending;
-        await _savePending(shopId);
-        notifyListeners();
+      if (remote != null) {
+        await _applyRemote(shopId, remote);
+        await _db.saveSetting(_seededKey(shopId), 'true');
+        return;
       }
 
-      final localPendingMissingOnServer =
-          _pendingChange != null && remotePending == null;
-      if (local != null &&
-          (remoteExpiry == null ||
-              local.expiryDate.isAfter(remoteExpiry) ||
-              localPendingMissingOnServer)) {
-        try {
-          await client.saveSubscriptionRemote(_remotePayload(local));
-        } catch (e) {
-          debugPrint('[SUBSCRIPTION SYNC] push failed: $e');
+      if (_current != null && !_current!.isTrial) {
+        // The backend answered, but it has no subscription record for this
+        // business. That is *not* proof that the account is on a trial: a
+        // partially migrated row, a business-scoped read that came back empty
+        // or a cancelled record all look the same from here. Wiping a paid
+        // plan to Trial on that silence is what made Enterprise/Business shops
+        // revert after a restart. Keep the cached plan (display + offline
+        // continuity) and let the next successful pull carry the truth.
+        debugPrint(
+            '[SUBSCRIPTION SYNC] backend reported no plan for $shopId — keeping cached ${_current!.plan.name}');
+        if (!seeded) {
+          // This device has never seeded the backend: publish the plan it
+          // already holds so the other devices can pull it.
+          await _pushRemote(shopId, _remotePayload(_current!));
         }
       }
     } finally {
       _isSyncing = false;
       notifyListeners();
     }
+  }
+
+  Future<void> _applyRemote(
+      String shopId, Map<String, dynamic> remote) async {
+    final remoteExpiry =
+        DateTime.tryParse(remote['expiryDate']?.toString() ?? '');
+    if (remoteExpiry == null) {
+      // An incomplete record must never wipe a usable local plan.
+      return;
+    }
+
+    final remotePlan = (remote['plan'] ?? '').toString().toLowerCase();
+    final remoteUserLimit = (remote['userLimit'] as num?)?.toInt() ?? 3;
+    final remoteBranchLimit = (remote['branchLimit'] as num?)?.toInt() ?? 1;
+    final remoteAddOns = _addOnSignatureFromRemote(remote['addOns']);
+    final local = _current;
+
+    final unchanged = local != null &&
+        local.plan.name.toLowerCase() == remotePlan &&
+        local.expiryDate.toUtc().isAtSameMomentAs(remoteExpiry.toUtc()) &&
+        local.userLimit == remoteUserLimit &&
+        local.branchLimit == remoteBranchLimit &&
+        _addOnSignature(local.addOns) == remoteAddOns;
+
+    if (!unchanged) {
+      final data = _localRowFromRemote(shopId, remote);
+      await _db.saveSubscription(data);
+      await _loadSubscription(shopId);
+      _startExpirationTimer();
+      notifyListeners();
+      debugPrint(
+          '[SUBSCRIPTION SYNC] adopted backend plan=$remotePlan expiry=${remoteExpiry.toIso8601String()}');
+    }
+
+    // Scheduled changes are part of the authoritative record as well.
+    final remotePending = _pendingFromRemote(remote);
+    if (remotePending != null &&
+        (_pendingChange == null ||
+            !_pendingChange!.effectiveDate
+                .isAtSameMomentAs(remotePending.effectiveDate))) {
+      _pendingChange = remotePending;
+      await _savePending(shopId);
+      notifyListeners();
+    }
+  }
+
+  String _addOnSignature(Iterable<SubscriptionAddOn> addOns) {
+    final names = addOns.map((e) => e.name).toList()..sort();
+    return names.join(',');
+  }
+
+  String _addOnSignatureFromRemote(Object? raw) {
+    Iterable<dynamic> names = const [];
+    if (raw is String && raw.trim().isNotEmpty) {
+      try {
+        names = (jsonDecode(raw) as List?) ?? const [];
+      } catch (_) {
+        names = const [];
+      }
+    } else if (raw is List) {
+      names = raw;
+    }
+    final list = names.map((e) => e.toString()).toList()..sort();
+    return list.join(',');
   }
 
   Map<String, dynamic> _remotePayload(ActiveSubscription sub) => {
@@ -494,11 +641,17 @@ class SubscriptionService extends ChangeNotifier {
       debugPrint('[SUBSCRIPTION SYNC] cancel failed: $e');
     }
     await startTrial(shopId);
-    unawaited(_syncWithServer(shopId));
+    final trial = _current;
+    if (trial != null) {
+      unawaited(_pushRemote(shopId, _remotePayload(trial)));
+    }
   }
 
   void clear() {
     _current = null;
+    _shopId = null;
+    _pendingChange = null;
+    _isReady = false;
     _expirationTimer?.cancel();
     _expirationTimer = null;
     notifyListeners();

@@ -8,6 +8,22 @@ import 'identity_service.dart';
 
 enum OutboxStatus { PENDING, UPLOADING, SYNCED, FAILED, CONFLICT }
 
+/// Retry delay for a FAILED outbox event.
+///
+/// Exponential from 2s, capped at 5 minutes so a recovered backend is picked up
+/// promptly, with ±20% jitter so many devices do not retry in lockstep after an
+/// outage. Exposed for tests; [OutboxService.getPendingEvents] uses it.
+int computeRetryDelaySeconds(int attemptCount, {double jitterFraction = 0}) {
+  final attempts = attemptCount.clamp(0, 20);
+  final exponential = pow(2, attempts).toInt();
+  final capped = min(exponential, 300);
+  if (jitterFraction <= 0) return capped;
+  final jitter = (capped * 0.2 * jitterFraction).round();
+  return (capped + jitter).clamp(1, 600);
+}
+
+final _retryRandom = Random();
+
 enum SyncEventType {
   PRODUCT_CREATED,
   PRODUCT_UPDATED,
@@ -146,9 +162,12 @@ class OutboxService {
       if (event.status == OutboxStatus.PENDING.name) {
         filtered.add(event);
       } else if (event.status == OutboxStatus.FAILED.name) {
-        // Exponential backoff retry delay logic: 2 ^ attemptCount seconds, capped at 1 hour (3600 seconds)
+        // Exponential backoff with jitter; capped at 5 minutes.
         final attempts = event.attemptCount;
-        final delaySeconds = min(pow(2, attempts).toInt(), 3600);
+        final delaySeconds = computeRetryDelaySeconds(
+          attempts,
+          jitterFraction: _retryRandom.nextDouble(),
+        );
         final lastAttempt = event.lastAttemptAt;
         if (lastAttempt == null || now.difference(lastAttempt).inSeconds >= delaySeconds) {
           filtered.add(event);
@@ -184,7 +203,7 @@ class OutboxService {
   /// 5. Record sync failure (triggers intelligent retry loop).
   Future<void> recordFailure(String eventId, String errorMessage) async {
     final row = await (_db.select(_db.syncOutbox)..where((t) => t.id.equals(eventId))).getSingleOrNull();
-    final newCount = (row?.attemptCount ?? 0) + 1;
+    final newCount = min((row?.attemptCount ?? 0) + 1, 20);
 
     await (_db.update(_db.syncOutbox)..where((t) => t.id.equals(eventId))).write(
       SyncOutboxCompanion(
@@ -210,10 +229,14 @@ class OutboxService {
     );
   }
 
-  /// 7. Force status reset on failed/conflict items for manually re-triggering synchronization.
+  /// 7. Reset transient failures so they retry immediately after recovery.
+  ///
+  /// CONFLICT rows are deliberately excluded: a business rejection (expired
+  /// subscription, insufficient stock, validation failure) must not be
+  /// re-queued as a fresh event just because the network came back.
   Future<int> resetFailedForSync() async {
     return (_db.update(_db.syncOutbox)
-          ..where((t) => t.status.isIn([OutboxStatus.FAILED.name, OutboxStatus.CONFLICT.name])))
+          ..where((t) => t.status.equals(OutboxStatus.FAILED.name)))
         .write(
       SyncOutboxCompanion(
         status: Value(OutboxStatus.PENDING.name),

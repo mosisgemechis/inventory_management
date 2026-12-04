@@ -63,6 +63,44 @@ def create_access_token(user_id: str, business_id: str, role: str, sec_rev: int 
     return jwt.encode(payload, settings.JWT_SECRET, algorithm=settings.JWT_ALGORITHM)
 
 
+EMAIL_VERIFICATION_TOKEN_MINUTES = 30
+
+
+def create_email_verification_token(email: str) -> str:
+    """Short-lived proof that the holder received a code for this address."""
+    now_utc = datetime.now(timezone.utc)
+    payload = {
+        "sub": (email or "").strip().lower(),
+        "type": "email_verification",
+        "iat": int(now_utc.timestamp()),
+        "exp": now_utc + timedelta(minutes=EMAIL_VERIFICATION_TOKEN_MINUTES),
+    }
+    return jwt.encode(payload, settings.JWT_SECRET, algorithm=settings.JWT_ALGORITHM)
+
+
+def decode_email_verification_token(token: str) -> Optional[str]:
+    """Returns the verified email address, or None if the token is unusable."""
+    if not token:
+        return None
+    try:
+        payload = jwt.decode(
+            token,
+            settings.JWT_SECRET,
+            algorithms=[settings.JWT_ALGORITHM],
+        )
+    except JWTError:
+        return None
+    if payload.get("type") != "email_verification":
+        return None
+    email = str(payload.get("sub") or "").strip().lower()
+    return email or None
+
+
+def email_verification_token_matches(token: Optional[str], email: str) -> bool:
+    verified = decode_email_verification_token(token or "")
+    return bool(verified) and verified == (email or "").strip().lower()
+
+
 def decode_access_token(token: str) -> Optional[dict]:
     """Returns payload dict or None if invalid/expired."""
     print(f"[JWT DEBUG] token present={bool(token)} length={len(token) if token else 0}")

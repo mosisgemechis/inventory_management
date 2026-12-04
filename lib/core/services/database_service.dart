@@ -5,7 +5,7 @@ import 'package:drift/drift.dart';
 import 'package:flutter/foundation.dart';
 import 'package:uuid/uuid.dart';
 import 'sync/device_id_service.dart';
-import '../models/models.dart' show parseDT;
+import '../models/models.dart' show parseDT, expiryDaysLeft;
 import '../utils/perf_logger.dart';
 import 'outbox_service.dart';
 import 'identity_service.dart';
@@ -262,12 +262,14 @@ class DatabaseService {
             bVal = whereArgs[2].toString();
           }
 
-          if (bVal != null) {
-            if (bVal == 'main') {
-              expr = expr & (t.branchId.equals('main') | t.branchId.isNull());
-            } else {
-              expr = expr & t.branchId.equals(bVal);
-            }
+          if (bVal != null && bVal != 'all') {
+            // Legacy/imported batches may carry a NULL or empty branch id.
+            // Treat them as belonging to the branch being queried instead of
+            // hiding them (which used to drop their expiry and quantity).
+            expr = expr &
+                (t.branchId.equals(bVal) |
+                    t.branchId.isNull() |
+                    t.branchId.equals(''));
           }
 
           // Dynamic Expiry filtering (matches both 'exp' and 'expiry_date')
@@ -422,7 +424,8 @@ class DatabaseService {
       if (whereArgs != null && whereArgs.isNotEmpty) {
         q.where((t) => t.shopId.equals(whereArgs[0].toString()));
       }
-      q.where((t) => t.syncStatus.isNotIn(const ['pendingDelete', 'rejected', 'conflict']));
+      q.where((t) => t.syncStatus
+          .isNotIn(const ['pendingDelete', 'rejected', 'conflict']));
       final res = await q.get();
       return res.map((r) => _saleToMap(r)).toList();
     }
@@ -737,6 +740,21 @@ class DatabaseService {
     }
   }
 
+  /// The currency this account uses: its own saved choice first, then the
+  /// value on its user row, then the shop default.
+  Future<String> resolveUserCurrency(String uid, {String? stored}) async {
+    if (uid.isNotEmpty) {
+      final perAccount = await getSetting('currency_$uid');
+      if (perAccount != null && perAccount.trim().isNotEmpty) {
+        return perAccount.trim().toUpperCase();
+      }
+    }
+    if (stored != null && stored.trim().isNotEmpty) {
+      return stored.trim().toUpperCase();
+    }
+    return ((await getSetting('currency')) ?? 'USD').trim().toUpperCase();
+  }
+
   Future<Map<String, dynamic>?> getCachedUser() async {
     final cachedJson = await getSetting('cached_user_json');
     if (cachedJson != null && cachedJson.trim().isNotEmpty) {
@@ -747,9 +765,9 @@ class DatabaseService {
           if (map['uid'] == null && map['id'] != null) {
             map['uid'] = map['id'];
           }
-          if (map['currency'] == null) {
-            map['currency'] = await getSetting('currency') ?? 'USD';
-          }
+          map['currency'] = await resolveUserCurrency(
+              map['uid']?.toString() ?? '',
+              stored: map['currency']?.toString());
           return map;
         }
       } catch (_) {}
@@ -762,8 +780,7 @@ class DatabaseService {
           ..where((t) => t.uid.equals(activeId)))
         .getSingleOrNull();
     if (row == null) return null;
-    // Load currency from settings as well to be sure
-    final currency = await getSetting('currency') ?? 'USD';
+    final currency = await resolveUserCurrency(row.uid, stored: row.currency);
 
     return {
       'uid': row.uid,
@@ -833,12 +850,16 @@ class DatabaseService {
     final entry = AppSettingsCompanion.insert(key: key, value: value);
     await _db.into(_db.appSettings).insertOnConflictUpdate(entry);
 
-    if (key == 'currency' || key == 'app_currency_symbol') {
-      final code = value.trim();
+    if (key == 'currency' || key.startsWith('currency_')) {
+      final code = value.trim().toUpperCase();
       if (code.isNotEmpty) {
-        final activeUid = await getSetting('active_user_id');
-        if (activeUid != null && activeUid.isNotEmpty) {
-          await (_db.update(_db.users)..where((t) => t.uid.equals(activeUid)))
+        // 'currency' is the shop default (active account only);
+        // 'currency_<uid>' is that account's own saved choice.
+        final targetUid = key == 'currency'
+            ? await getSetting('active_user_id')
+            : key.substring('currency_'.length);
+        if (targetUid != null && targetUid.isNotEmpty) {
+          await (_db.update(_db.users)..where((t) => t.uid.equals(targetUid)))
               .write(UsersCompanion(currency: Value(code)));
         }
       }
@@ -880,12 +901,16 @@ class DatabaseService {
   Future<void> updateUserCurrency(String uid, String newCurrency,
       {bool isFromSync = false}) async {
     final clean = newCurrency.trim().toUpperCase();
-    if (uid.isNotEmpty) {
-      await (_db.update(_db.users)..where((t) => t.uid.equals(uid)))
-          .write(UsersCompanion(currency: Value(clean)));
+    if (clean.isEmpty) return;
+    if (uid.isEmpty) {
+      await saveSetting('currency', clean, isFromSync: isFromSync);
+      return;
     }
-    await saveSetting('currency', clean, isFromSync: isFromSync);
-    await saveSetting('app_currency_symbol', '$clean ', isFromSync: isFromSync);
+    // Currency belongs to the account: write it on the user row and under a
+    // per-account setting key, which the outbox mirrors to the backend.
+    await (_db.update(_db.users)..where((t) => t.uid.equals(uid)))
+        .write(UsersCompanion(currency: Value(clean)));
+    await saveSetting('currency_$uid', clean, isFromSync: isFromSync);
   }
 
   Future<String?> getSetting(String key) async {
@@ -1153,10 +1178,16 @@ class DatabaseService {
     final sql = (effectiveBranch == 'all')
         ? '''
       SELECT p.*, ps.quantity AS branch_quantity, ps.branch_id AS stock_branch_id,
-        (SELECT MIN(b.expiry_date) FROM batches b 
-          WHERE b.shop_id = p.shop_id AND b.item_id = p.id 
-          AND b.branch_id = ps.branch_id
-          AND b.quantity > 0) AS branch_expiry
+        p.expiry_date AS product_expiry,
+        COALESCE(
+          (SELECT MIN(b.expiry_date) FROM batches b 
+            WHERE b.shop_id = p.shop_id AND b.item_id = p.id 
+            AND (b.branch_id = ps.branch_id OR b.branch_id IS NULL OR b.branch_id = '')
+            AND b.quantity > 0),
+          (SELECT MIN(b2.expiry_date) FROM batches b2
+            WHERE b2.shop_id = p.shop_id AND b2.item_id = p.id
+            AND b2.quantity > 0)
+        ) AS branch_expiry
       FROM product_stocks ps
       JOIN products p ON ps.product_id = p.id AND ps.shop_id = p.shop_id
         AND (p.branch_id = ps.branch_id OR (p.branch_id IS NULL AND ps.branch_id = 'main'))
@@ -1166,10 +1197,16 @@ class DatabaseService {
         : '''
       SELECT p.*, COALESCE(ps.quantity, 0) AS branch_quantity,
         ? AS effective_branch_id,
-        (SELECT MIN(b.expiry_date) FROM batches b 
-          WHERE b.shop_id = p.shop_id AND b.item_id = p.id 
-          AND (b.branch_id = ? OR (b.branch_id IS NULL AND ? = 'main'))
-          AND b.quantity > 0) AS branch_expiry
+        p.expiry_date AS product_expiry,
+        COALESCE(
+          (SELECT MIN(b.expiry_date) FROM batches b 
+            WHERE b.shop_id = p.shop_id AND b.item_id = p.id 
+            AND (b.branch_id = ? OR b.branch_id IS NULL OR b.branch_id = '')
+            AND b.quantity > 0),
+          (SELECT MIN(b2.expiry_date) FROM batches b2
+            WHERE b2.shop_id = p.shop_id AND b2.item_id = p.id
+            AND b2.quantity > 0)
+        ) AS branch_expiry
       FROM products p
       LEFT JOIN product_stocks ps 
         ON ps.shop_id = p.shop_id 
@@ -1186,7 +1223,6 @@ class DatabaseService {
         : [
             Variable.withString(effectiveBranch), // effective_branch_id alias
             Variable.withString(effectiveBranch), // b.branch_id = ?
-            Variable.withString(effectiveBranch), // ? = 'main' check
             Variable.withString(effectiveBranch), // ps.branch_id = ?
             Variable.withString(shopId),
             Variable.withString(effectiveBranch), // p.branch_id = ?
@@ -1204,8 +1240,11 @@ class DatabaseService {
           return rows.map((r) {
             try {
               final m = r.data;
+              // Soonest open batch expiry wins; the product-level cache is the
+              // fallback so a badge never disappears just because a batch was
+              // created under a different branch id (or has no branch at all).
               final rawExp = m['branch_expiry'] ??
-                  m['exp'] ??
+                  m['product_expiry'] ??
                   m['expiry_date'] ??
                   m['expiryDate'];
               final expVal = parseDT(rawExp)?.toIso8601String();
@@ -1331,8 +1370,8 @@ class DatabaseService {
 
   Future<bool> isUsernameTaken(String username) async {
     final res = await (_db.select(_db.users)
-          ..where((t) =>
-              t.username.lower().equals(username.toLowerCase().trim())))
+          ..where(
+              (t) => t.username.lower().equals(username.toLowerCase().trim())))
         .get();
     return res.isNotEmpty;
   }
@@ -1660,6 +1699,51 @@ class DatabaseService {
   /// - "expired_product" → product already past its expiry date
   ///
   /// Deduplication is handled inside addNotification() (24 h window per type+itemId).
+  /// Rebuilds the product-level expiry cache from the batch ledger.
+  ///
+  /// `products.expiry_date` is a cache of the soonest open batch expiry. Older
+  /// builds (and any write that ran while the batch sat under another branch
+  /// id) could store the batch but miss the product cache, leaving it NULL
+  /// forever — so the card badge never appeared, including after a restart.
+  /// This pass makes the data self-healing on startup and is idempotent.
+  Future<int> repairExpiryCache(String shopId) async {
+    try {
+      final repaired = await _db.customUpdate(
+        '''
+        UPDATE products
+           SET expiry_date = (
+                 SELECT MIN(b.expiry_date) FROM batches b
+                  WHERE b.shop_id = products.shop_id
+                    AND b.item_id = products.id
+                    AND b.quantity > 0
+                    AND b.expiry_date IS NOT NULL)
+         WHERE shop_id = ?
+           AND EXISTS (
+                 SELECT 1 FROM batches bl
+                  WHERE bl.shop_id = products.shop_id
+                    AND bl.item_id = products.id
+                    AND bl.expiry_date IS NOT NULL)
+           AND expiry_date IS NOT (
+                 SELECT MIN(b2.expiry_date) FROM batches b2
+                  WHERE b2.shop_id = products.shop_id
+                    AND b2.item_id = products.id
+                    AND b2.quantity > 0
+                    AND b2.expiry_date IS NOT NULL)
+        ''',
+        variables: [Variable.withString(shopId)],
+        updates: {_db.products},
+      );
+      if (repaired > 0) {
+        debugPrint(
+            '[EXPIRY REPAIR] Rebuilt expiry cache for $repaired product row(s) in $shopId');
+      }
+      return repaired;
+    } catch (e) {
+      debugPrint('[EXPIRY REPAIR] Skipped: $e');
+      return 0;
+    }
+  }
+
   Future<void> checkAndNotifyExpiry(String shopId) async {
     final sw = Stopwatch()..start();
     try {
@@ -1673,7 +1757,7 @@ class DatabaseService {
       for (final p in products) {
         final exp = p.expiryDate;
         if (exp == null) continue;
-        final days = exp.difference(now).inDays;
+        final days = expiryDaysLeft(exp, now: now);
         final name = p.name;
         final pid = p.id;
 
@@ -1693,7 +1777,7 @@ class DatabaseService {
             'shopId': shopId,
             'title': '🕐 Expiring Soon',
             'message':
-                '"$name" expires in $days day(s). Take action before it\'s too late.',
+                '"$name" expires ${days == 0 ? 'today' : 'in $days day(s)'}. Take action before it\'s too late.',
             'type': 'expiry_warning',
             'priority': days <= 2 ? 'high' : 'normal',
             'itemId': pid,
@@ -1717,6 +1801,7 @@ class DatabaseService {
     String id,
     Map<String, dynamic> data, {
     bool queueSync = true,
+    bool syncStock = true,
   }) async {
     final String shopId = data['shopId']?.toString() ?? 'default_shop';
     final String branchId = data['branchId']?.toString() ?? 'main';
@@ -1758,12 +1843,27 @@ class DatabaseService {
         syncStatus:
             queueSync ? const Value('pendingUpload') : const Value('synced'),
       );
-      await (_db.update(_db.products)
-            ..where((t) => t.id.equals(id) & t.branchId.equals(branchId)))
+      // products is keyed by (id, branch_id). Updating by id alone rewrites the
+      // branch of EVERY row that shares the id, which throws "UNIQUE constraint
+      // failed: products.id, products.branch_id" as soon as the same product
+      // exists in two branches (e.g. after an inter-branch transfer). Scope the
+      // write to the row's branch whenever the caller supplies one.
+      final bool hasBranch = data['branchId'] != null;
+      final int matched = await (_db.update(_db.products)
+            ..where((t) => hasBranch
+                ? t.id.equals(id) & t.branchId.equals(branchId)
+                : t.id.equals(id)))
           .write(entry);
+      if (hasBranch && matched == 0) {
+        // Legacy rows can live under a different branch than the caller sent;
+        // retry by id only, but never rewrite the branch (that is what used to
+        // collide with the composite key).
+        await (_db.update(_db.products)..where((t) => t.id.equals(id))).write(
+            entry.copyWith(branchId: const Value.absent()));
+      }
 
       // Bug #1 (Legacy): Ensure product_stocks remains synced with products table during flat updates
-      if (data['quantity'] != null) {
+      if (syncStock && data['quantity'] != null) {
         await saveProductStock(
           shopId: shopId,
           productId: id,
@@ -1991,7 +2091,13 @@ class DatabaseService {
       branchName: Value(data['branchName']?.toString() ??
           data['branch_name']?.toString() ??
           'Main Branch'),
-      currency: Value(data['currency']?.toString() ?? 'USD'),
+      // A synced user record may not carry a currency; never overwrite the
+      // account's saved choice with a default in that case.
+      currency: Value(data['currency']?.toString().trim().isNotEmpty == true
+          ? data['currency'].toString().trim().toUpperCase()
+          : ((existing?.currency ?? '').trim().isNotEmpty
+              ? existing!.currency.trim().toUpperCase()
+              : 'USD')),
       permissions: Value(data['permissions'] is Map
           ? jsonEncode(data['permissions'])
           : data['permissions']?.toString()),
@@ -2316,11 +2422,8 @@ class DatabaseService {
     final recordId = data['id']?.toString().trim().isNotEmpty == true
         ? data['id'].toString()
         : _uuid.v4();
-    final rawExp = data['expiryDate'];
-    DateTime? expiry;
-    if (rawExp is DateTime)
-      expiry = rawExp;
-    else if (rawExp is String) expiry = DateTime.tryParse(rawExp);
+    final rawExp = data['expiryDate'] ?? data['expiry'] ?? data['exp'];
+    final expiry = parseDT(rawExp);
 
     final entry = PurchasesCompanion.insert(
       id: recordId,
