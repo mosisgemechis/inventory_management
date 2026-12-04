@@ -53,6 +53,7 @@ import '../../core/models/subscription_models.dart';
 import '../../core/services/feature_gating_service.dart';
 import '../../core/widgets/upgrade_modal.dart';
 import '../subscription/subscription_screen.dart';
+import '../onboarding/onboarding_tour.dart';
 
 class AdminDashboardScreen extends StatefulWidget {
   const AdminDashboardScreen({super.key});
@@ -77,6 +78,12 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
   final ReportingService _reporting = ReportingService();
   final InventoryRepository _repo = InventoryRepository();
   int _selectedIndex = 0;
+
+  /// First-run interactive walkthrough. Shown until the account finishes or
+  /// skips it; the flag is stored locally so it never syncs to another device.
+  bool _showOnboardingTour = false;
+  bool _onboardingChecked = false;
+  String _onboardingShopName = '';
   String _reportFilter = 'Daily';
   // Reports read a one-shot snapshot: a live query that never emits can then
   // never leave the tab spinning, and Refresh pulls a new snapshot.
@@ -163,6 +170,8 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
           _homeInventoryStream = _db.watchProducts(user.shopId).toMainThread();
           _loadCurrency();
         });
+        // Start the first-run tour once the dashboard has painted.
+        unawaited(_maybeStartOnboarding(user));
         // Proactively generate expiry warnings and expired-product notifications
         _db.checkAndNotifyExpiry(user.shopId).catchError((_) {});
         // Self-heal the expiry cache from the batch ledger first (older writes
@@ -181,6 +190,47 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
             'App Startup / Dashboard Init', sw.elapsedMilliseconds);
       }
     });
+  }
+
+  /// Opens the first-run tour for an account that has never completed it.
+  Future<void> _maybeStartOnboarding(AppUser user) async {
+    if (_onboardingChecked) return;
+    _onboardingChecked = true;
+    try {
+      final done = await _db.getSetting('onboarding_tour_done_${user.id}');
+      if (done == '1' || !mounted) return;
+      final shopName = (await _db.getSetting('shopName')) ?? '';
+      if (!mounted) return;
+      setState(() {
+        _onboardingShopName = shopName;
+        _showOnboardingTour = true;
+      });
+    } catch (e) {
+      debugPrint('[ONBOARDING] could not start tour: $e');
+    }
+  }
+
+  /// The tour switches to the real tab, so the step is learned by doing.
+  void _openOnboardingTab(String uid) {
+    final user = Provider.of<AuthService>(context, listen: false).user;
+    if (user == null) return;
+    final index = _getSidebarItems(user).indexWhere((it) => it.uid == uid);
+    if (index >= 0) setState(() => _selectedIndex = index);
+  }
+
+  void _finishOnboarding() {
+    if (!mounted) return;
+    final user = Provider.of<AuthService>(context, listen: false).user;
+    setState(() => _showOnboardingTour = false);
+    if (user != null) unawaited(_persistOnboardingDone(user.id));
+  }
+
+  Future<void> _persistOnboardingDone(String uid) async {
+    try {
+      await _db.saveSetting('onboarding_tour_done_$uid', '1');
+    } catch (e) {
+      debugPrint('[ONBOARDING] could not save completion: $e');
+    }
   }
 
   void _setFilter(String type) {
@@ -489,7 +539,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
     final bool desktop = MediaQuery.sizeOf(context).width > 900;
     final sidebarItems = _getSidebarItems(user);
 
-    return Scaffold(
+    final scaffold = Scaffold(
       key: const ValueKey('admin_scaffold'),
       backgroundColor: Theme.of(context).scaffoldBackgroundColor,
       appBar: desktop ? null : _buildMobileAppBar(user),
@@ -641,6 +691,31 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
       ),
       bottomNavigationBar: desktop ? null : _buildBottomNav(),
       floatingActionButton: _buildCorrectFAB(user, sidebarItems),
+    );
+
+    if (!_showOnboardingTour) return scaffold;
+
+    return Stack(
+      children: [
+        scaffold,
+        Positioned.fill(
+          child: OnboardingTour(
+            userName: user.fullName.isNotEmpty ? user.fullName : user.username,
+            shopName: _onboardingShopName,
+            isDesktop: desktop,
+            tabs: sidebarItems
+                .map((item) => OnboardingTab(
+                      uid: item.uid,
+                      label: item.label,
+                      icon: item.icon,
+                    ))
+                .toList(),
+            onOpenTab: _openOnboardingTab,
+            onAddFirstProduct: () => _showAddItemDialog(user),
+            onFinished: _finishOnboarding,
+          ),
+        ),
+      ],
     );
   }
 

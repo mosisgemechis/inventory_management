@@ -833,6 +833,7 @@ class DatabaseService {
       return true;
     }
     if (k.startsWith('identity_') ||
+        k.startsWith('onboarding_') ||
         k == 'access_token' ||
         k == 'refresh_token' ||
         k == 'cloud_business_id' ||
