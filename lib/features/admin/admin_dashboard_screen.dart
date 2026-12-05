@@ -2865,6 +2865,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
   }
 
   void _showAddBranchDialog(String shopId) async {
+    TutorialBridge.emit('dialog:branch');
     if (!_planGate(
       allowed: FeatureGatingService.canManageBranches(),
       title: 'Branches are locked',
@@ -2993,6 +2994,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
     } catch (_) {
       // If the count fails, still let the admin open the wizard.
     }
+    TutorialBridge.emit('dialog:staff');
     Navigator.of(context).push(
       MaterialPageRoute(
         builder: (_) => _AddStaffWizard(
@@ -3989,6 +3991,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
   }
 
   void _showQuickRestockDialog(AppUser user, Map<String, dynamic> product) {
+    TutorialBridge.emit('dialog:restock');
     final qtyC = TextEditingController();
     final costC =
         TextEditingController(text: (product['buyingPrice'] ?? '').toString());
@@ -4346,6 +4349,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
   void _showGlobalRestockSearchDialog(AppUser user,
       {bool isForPurchase = false}) {
     final searchC = TextEditingController();
+    TutorialBridge.emit('dialog:restock');
     showDialog(
       context: context,
       builder: (ctx) => StatefulBuilder(
@@ -4563,6 +4567,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
 
   void _showAdminPurchaseDialog(AppUser user,
       {Map<String, dynamic>? prefillProduct, bool forceShowSupplier = false}) {
+    TutorialBridge.emit('dialog:purchase');
     if (!_planGate(
       allowed: FeatureGatingService.canAddPurchases(),
       title: 'Purchases are locked',
@@ -5717,6 +5722,9 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                                       backgroundColor: pathStr == 'Cancelled'
                                           ? AppColors.warning
                                           : AppColors.success));
+                              TutorialBridge.emit(pathStr == 'Cancelled'
+                                  ? 'report:export:cancelled'
+                                  : 'report:exported');
                               if (LearningModeService.instance.isActive) {
                                 unawaited(LearningModeService.instance.explain(
                                   context,
@@ -6298,6 +6306,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                       }
 
                       if (mounted && pathStr != "Cancelled") {
+                        TutorialBridge.emit('transactions:exported');
                         rootScaffoldMessengerKey.currentState!.showSnackBar(
                             SnackBar(
                                 content: Text("Export saved: $pathStr"),
@@ -6643,6 +6652,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
       message:
           'Moving stock between branches needs a plan with multi-branch management.',
     )) return;
+    TutorialBridge.emit('dialog:transfer');
     showDialog(
       context: context,
       builder: (ctx) => _InteractiveTransferStockDialog(

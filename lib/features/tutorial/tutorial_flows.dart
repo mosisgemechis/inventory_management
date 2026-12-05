@@ -326,7 +326,10 @@ List<TutorialStep> _restockSteps(Set<String> tabUids, bool isDesktop,
         targetKey: 'tour.inventory.restock',
         openTab: 'inventory',
         allowMissingTarget: true,
-        advance: TutorialAdvance.onContinue,
+        event: 'dialog:restock',
+        afterTitle: 'Restock dialog',
+        afterBody:
+            'Enter the units received, what they cost and (for perishables) the expiry, then save. The app adds a tracked batch and raises the product stock immediately; low-stock alerts clear when the new total is above the threshold.',
       ),
     ];
 
@@ -349,7 +352,10 @@ List<TutorialStep> _transferStockSteps(Set<String> tabUids, bool isDesktop,
         targetKey: 'tour.inventory.transfer',
         openTab: 'inventory',
         allowMissingTarget: true,
-        advance: TutorialAdvance.onContinue,
+        event: 'dialog:transfer',
+        afterTitle: 'Transfer dialog',
+        afterBody:
+            'Choose the source and destination branch, the product and the units. Saving deducts from the source and adds to the destination in the same local transaction, and both appear in the audit history.',
       ),
     ];
 
@@ -378,7 +384,10 @@ List<TutorialStep> _purchasesSteps(Set<String> tabUids, bool isDesktop) => [
             'Use Restock here to quickly add units from a supplier to an existing product and record the supplier invoice.',
         targetKey: 'tour.purchases.add',
         openTab: 'purchases',
-        advance: TutorialAdvance.onContinue,
+        event: 'dialog:restock',
+        afterTitle: 'Restock from here',
+        afterBody:
+            'This opens the same restock dialog on the purchase screen: choose the product, units and supplier cost. The stock and batch history update exactly as they do from Inventory.',
       ),
       const TutorialStep(
         id: 'purchases_new',
@@ -387,7 +396,10 @@ List<TutorialStep> _purchasesSteps(Set<String> tabUids, bool isDesktop) => [
             'Tap Add Purchase to record a supplier purchase with unit cost, supplier name, and paid or credit status.',
         targetKey: 'tour.purchases.newPurchase',
         openTab: 'purchases',
-        advance: TutorialAdvance.onContinue,
+        event: 'dialog:purchase',
+        afterTitle: 'Purchase record',
+        afterBody:
+            'The purchase form records what the supplier delivered: product, quantity, unit cost, and whether it was paid or on credit. Saving increases your stock and, for credit, adds the amount to what you owe that supplier.',
       ),
     ];
 
@@ -466,7 +478,10 @@ List<TutorialStep> _transactionsSteps(Set<String> tabUids, bool isDesktop) => [
             'Exports your filtered sales history (items, quantities, prices, profit, payment status, and timestamps) to PDF or Excel (.xlsx). The file is saved to your device storage and its path is shown in a confirmation banner.',
         targetKey: 'tour.transactions.export',
         openTab: 'transactions',
-        advance: TutorialAdvance.onContinue,
+        event: 'transactions:exported',
+        afterTitle: 'Transaction history exported',
+        afterBody:
+            'The file contains the sales matching your current branch and date filter: items, quantities, prices, profit, payment status and timestamps. It is saved as PDF or Excel to your device storage and the banner shows where it was written.',
       ),
     ];
 
@@ -505,7 +520,10 @@ List<TutorialStep> _employeesSteps(Set<String> tabUids, bool isDesktop) => [
             'Tap Add Account to create a Cashier, Staff, Manager, or Admin login and assign branch access & permissions.',
         targetKey: 'tour.users.add',
         openTab: 'users',
-        advance: TutorialAdvance.onContinue,
+        event: 'dialog:staff',
+        afterTitle: 'Employee wizard',
+        afterBody:
+            'The wizard creates the login, sets the role (Cashier, Staff, Manager or Admin), assigns branch access and ticks the permissions that role may use. The person can sign in on their own device; nothing is shared until you save.',
       ),
     ];
 
@@ -525,7 +543,10 @@ List<TutorialStep> _branchesSteps(Set<String> tabUids, bool isDesktop) => [
             'Tap New Branch to add another store or warehouse location. You can switch branches from the top bar or transfer stock between them.',
         targetKey: 'tour.branches.add',
         openTab: 'branches',
-        advance: TutorialAdvance.onContinue,
+        event: 'dialog:branch',
+        afterTitle: 'New branch',
+        afterBody:
+            'The branch is created with its own stock and sales, and the branch selector at the top switches the whole app to it. Use Transfer Stock to move units between branches afterwards.',
       ),
     ];
 
@@ -554,7 +575,10 @@ List<TutorialStep> _reportsSteps(Set<String> tabUids, bool isDesktop) => [
         targetKey: 'tour.reports.export',
         openTab: 'reports',
         allowMissingTarget: true,
-        advance: TutorialAdvance.onContinue,
+        event: 'report:exported',
+        afterTitle: 'Report exported',
+        afterBody:
+            'The report you just exported contains revenue, net profit, order counts, top-selling products and debt totals for the period you selected. It was written as PDF or Excel (.xlsx) to your device storage, and the confirmation banner shows the exact file path.',
       ),
     ];
 

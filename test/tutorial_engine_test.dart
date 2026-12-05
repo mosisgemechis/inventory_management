@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:inventory_manager/features/tutorial/tutorial_engine.dart';
 import 'package:inventory_manager/features/tutorial/tutorial_flows.dart';
@@ -215,5 +216,90 @@ void main() {
     expect(keys, contains('tour.more'));
     expect(keys, contains('tour.more.reports'));
     expect(steps.map((s) => s.event), contains('more:open'));
+  });
+
+  testWidgets('keyboard traversal cannot reach controls behind the dim',
+      (tester) async {
+    var otherTaps = 0;
+    final backgroundFocus = FocusNode();
+    final controller = controllerFor(const [
+      TutorialStep(
+        id: 'lock',
+        title: 'Press the target',
+        body: 'keyboard must stay inside the tutorial',
+        targetKey: 'target',
+        advance: TutorialAdvance.onContinue,
+      ),
+    ]);
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(
+        body: Stack(
+          children: [
+            Positioned.fill(
+              child: Column(
+                children: [
+                  const SizedBox(height: 80),
+                  ElevatedButton(
+                    key: const ValueKey('target'),
+                    onPressed: () {},
+                    child: const Text('Target'),
+                  ),
+                  ElevatedButton(
+                    focusNode: backgroundFocus,
+                    onPressed: () => otherTaps++,
+                    child: const Text('Other'),
+                  ),
+                ],
+              ),
+            ),
+            Positioned.fill(child: TutorialOverlay(controller: controller)),
+          ],
+        ),
+      ),
+    ));
+    await pumpFrames(tester);
+
+    for (var i = 0; i < 6; i++) {
+      await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+      await tester.pump();
+    }
+    expect(backgroundFocus.hasFocus, isFalse,
+        reason: 'Tab must not move focus out of the tutorial');
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await pumpFrames(tester);
+    expect(otherTaps, 0);
+  });
+
+  testWidgets('result explanation leaves the screen it explains usable',
+      (tester) async {
+    var otherTaps = 0;
+    final controller = controllerFor(const [
+      TutorialStep(
+        id: 'action',
+        title: 'Restock',
+        body: 'press Restock',
+        event: 'dialog:restock',
+        afterTitle: 'Restock dialog',
+        afterBody: 'This is what the dialog you opened does.',
+      ),
+      TutorialStep(
+        id: 'later',
+        title: 'Later',
+        body: 'body',
+        advance: TutorialAdvance.onContinue,
+        center: true,
+      ),
+    ]);
+    await tester.pumpWidget(lockedApp(controller,
+        onTarget: () {}, onOther: () => otherTaps++));
+    await pumpFrames(tester);
+    controller.handleEvent('dialog:restock');
+    await pumpFrames(tester);
+
+    expect(find.text('Restock dialog'), findsOneWidget);
+    await tester.tap(find.text('Other'), warnIfMissed: false);
+    await pumpFrames(tester);
+    expect(otherTaps, 1,
+        reason: 'the opened dialog must not be dimmed or blocked');
   });
 }

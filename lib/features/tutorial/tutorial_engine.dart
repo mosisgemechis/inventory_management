@@ -357,15 +357,9 @@ class _TutorialOverlayState extends State<TutorialOverlay>
   /// controls of tabs that are not on screen, which made the tour point at
   /// invisible widgets and report a missing target on the visible tab.
   bool _isPainted(RenderObject box) {
-    bool offstage = false;
-    RenderObject? current = box;
-    while (current != null) {
-      if (current is RenderOffstage && current.offstage) offstage = true;
-      current = current.parent;
-    }
-    if (offstage) return false;
-
-    current = box.parent;
+    // Offstage subtrees are already rejected by _elementFor; the remaining
+    // ambiguity is IndexedStack, which lays out every tab.
+    RenderObject? current = box.parent;
     while (current != null) {
       if (current is RenderIndexedStack) {
         final activeIndex = current.index ?? 0;
@@ -410,6 +404,60 @@ class _TutorialOverlayState extends State<TutorialOverlay>
       if (r.width * r.height > size.width * size.height * 0.7) return;
       rects.add(r);
     });
+    return rects;
+  }
+
+  /// Controls two levels around the target (toolbar actions, dialog buttons,
+  /// list rows). The card must never hide something the user is being taught.
+  List<Rect> _nearbyControlRects(Element element, Rect target) {
+    final size = _overlaySize();
+    final rects = <Rect>[];
+    Element? scope;
+    element.visitAncestorElements((ancestor) {
+      scope = ancestor;
+      return false; // stop at the immediate parent
+    });
+    for (var depth = 0; depth < 2 && scope != null; depth++) {
+      scope!.visitChildElements((child) {
+        void visit(Element node) {
+          if (rects.length >= 24) return;
+          final widget = node.widget;
+          final isControl = widget is ButtonStyleButton ||
+              widget is IconButton ||
+              widget is InkWell ||
+              widget is TextField ||
+              widget is ListTile ||
+              widget is Switch ||
+              widget is Checkbox ||
+              widget is Radio ||
+              widget is Chip;
+          if (isControl) {
+            final ro = node.renderObject;
+            if (ro is RenderBox &&
+                ro.attached &&
+                ro.hasSize &&
+                !ro.size.isEmpty) {
+              final r = _rectInOverlay(ro);
+              if (r != null &&
+                  !r.inflate(6).contains(target.center) &&
+                  r.width * r.height < size.width * size.height * 0.6) {
+                rects.add(r);
+              }
+            }
+            return; // do not descend into the control's own children
+          }
+          node.visitChildElements(visit);
+        }
+
+        visit(child);
+      });
+      Element? next;
+      scope!.visitAncestorElements((ancestor) {
+        next = ancestor;
+        return false;
+      });
+      scope = next;
+    }
     return rects;
   }
 
@@ -508,7 +556,10 @@ class _TutorialOverlayState extends State<TutorialOverlay>
       final r = _rectForKey(k);
       if (r != null) extraRects.add(r);
     }
-    final neighbours = _siblingRects(element, rect);
+    final neighbours = <Rect>[
+      ..._siblingRects(element, rect),
+      ..._nearbyControlRects(element, rect),
+    ];
 
     if (!_rectClose(_rect, rect) ||
         _missingKey != null ||
@@ -583,9 +634,14 @@ class _TutorialOverlayState extends State<TutorialOverlay>
 
     final children = <Widget>[
       Positioned.fill(
-        child: targetRect == null
-            ? buildBackdrop(null)
-            : TweenAnimationBuilder<Rect?>(
+        // The "what just happened" card never dims or locks the page: it
+        // explains a dialog or screen the user just opened, and that screen
+        // must stay fully visible and usable.
+        child: resultMode
+            ? const SizedBox.shrink()
+            : targetRect == null
+                ? buildBackdrop(null)
+                : TweenAnimationBuilder<Rect?>(
                 key: ValueKey<int>(_rectEpoch),
                 tween: RectTween(
                   begin: _fromRect ?? targetRect,
@@ -595,8 +651,9 @@ class _TutorialOverlayState extends State<TutorialOverlay>
                     ? Duration.zero
                     : const Duration(milliseconds: 220),
                 curve: Curves.easeOutCubic,
-                builder: (_, animatedRect, __) => buildBackdrop(animatedRect),
-              ),
+                    builder: (_, animatedRect, __) =>
+                        buildBackdrop(animatedRect),
+                  ),
       ),
     ];
 
@@ -604,7 +661,21 @@ class _TutorialOverlayState extends State<TutorialOverlay>
         ? _buildResultCard(context, isDark, cardWidth)
         : _buildCard(context, isDark, missing, cardWidth);
 
-    if (targetRect == null) {
+    if (resultMode) {
+      children.add(
+        Positioned.fill(
+          child: SafeArea(
+            child: Align(
+              alignment: Alignment.bottomCenter,
+              child: Padding(
+                padding: const EdgeInsets.all(16),
+                child: SizedBox(width: cardWidth, child: card),
+              ),
+            ),
+          ),
+        ),
+      );
+    } else if (targetRect == null) {
       children.add(
         Positioned.fill(
           child: Center(
@@ -747,14 +818,22 @@ class _TutorialOverlayState extends State<TutorialOverlay>
     final borderColor = isDark ? const Color(0xFF2C3A4F) : const Color(0xFFE2E8F0);
     final step = _step;
 
-    return CallbackShortcuts(
+    return FocusTraversalGroup(
+      policy: WidgetOrderTraversalPolicy(),
+      child: Shortcuts(
+        shortcuts: const <ShortcutActivator, Intent>{
+          SingleActivator(LogicalKeyboardKey.tab): NextFocusIntent(),
+          SingleActivator(LogicalKeyboardKey.tab, shift: true):
+              PreviousFocusIntent(),
+        },
+        child: CallbackShortcuts(
       bindings: <ShortcutActivator, VoidCallback>{
         const SingleActivator(LogicalKeyboardKey.escape): _controller.pause,
         if (!_controller.isWaiting)
           const SingleActivator(LogicalKeyboardKey.enter): _controller.next,
       },
       child: Focus(
-        autofocus: true,
+          autofocus: true,
         child: Material(
           color: Colors.transparent,
           child: Container(
@@ -915,6 +994,8 @@ class _TutorialOverlayState extends State<TutorialOverlay>
               ),
             ),
           ),
+        ),
+      ),
         ),
       ),
     );
