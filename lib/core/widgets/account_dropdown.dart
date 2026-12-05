@@ -12,6 +12,8 @@ import '../utils/user_messages.dart';
 import '../models/models.dart';
 import '../models/subscription_models.dart';
 import '../../features/subscription/subscription_screen.dart';
+import '../../features/tutorial/tutorial_engine.dart';
+import '../../features/tutorial/control_explanations.dart';
 import '../../main.dart';
 import 'account_security_dialog.dart';
 import 'change_password_dialog.dart';
@@ -57,6 +59,9 @@ class AccountDropdown extends StatelessWidget {
   }
 
   void _showAccountPanel(BuildContext context, AppUser user) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      TutorialBridge.emit('account:opened');
+    });
     showGeneralDialog(
       context: context,
       barrierDismissible: true,
@@ -186,6 +191,7 @@ class _AccountPanelContent extends StatelessWidget {
 
               // Primary Account Actions
               _AccountMenuItem(
+                key: const ValueKey('tour.account.profile'),
                 icon: Icons.person_outline_rounded,
                 label: "My Profile",
                 onTap: () {
@@ -243,6 +249,7 @@ class _AccountPanelContent extends StatelessWidget {
               // Subscription & Preferences
               if (user.hasPermission(AppUser.pManageBilling))
                 _AccountMenuItem(
+                  key: const ValueKey('tour.account.subscription'),
                   icon: Icons.payment_outlined,
                   label: "Billing & Subscription",
                   onTap: () {
@@ -279,10 +286,18 @@ class _AccountPanelContent extends StatelessWidget {
 
               const Divider(height: 1),
               _AccountMenuItem(
+                key: const ValueKey('tour.account.logout'),
                 icon: Icons.logout_rounded,
                 label: "Log Out",
                 color: Colors.redAccent,
                 onTap: () async {
+                  if (LearningModeService.instance.isActive) {
+                    await LearningModeService.instance.explain(
+                      context,
+                      'tour.account.logout',
+                    );
+                    return;
+                  }
                   Navigator.pop(context);
                   await Provider.of<AuthService>(context, listen: false)
                       .signOut();
@@ -386,6 +401,7 @@ class _AccountMenuItem extends StatelessWidget {
   final Color? color;
 
   const _AccountMenuItem({
+    super.key,
     required this.icon,
     required this.label,
     this.trailing,

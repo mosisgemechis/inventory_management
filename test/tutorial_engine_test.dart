@@ -1,0 +1,219 @@
+import 'dart:io';
+
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:inventory_manager/features/tutorial/tutorial_engine.dart';
+import 'package:inventory_manager/features/tutorial/tutorial_flows.dart';
+
+void main() {
+  TutorialController controllerFor(
+    List<TutorialStep> steps, {
+    VoidCallback? finished,
+  }) =>
+      TutorialController(
+        steps: steps,
+        onStepChanged: (_) {},
+        onFinished: finished ?? () {},
+      );
+
+  Future<void> pumpFrames(WidgetTester tester) async {
+    await tester.pump();
+    for (var i = 0; i < 4; i++) {
+      await tester.pump(const Duration(milliseconds: 120));
+    }
+  }
+
+  Widget lockedApp(TutorialController controller, {
+    required VoidCallback onTarget,
+    required VoidCallback onOther,
+  }) {
+    return MaterialApp(
+      home: Scaffold(
+        body: Stack(
+          children: [
+            Positioned.fill(
+              child: Column(
+                children: [
+                  const SizedBox(height: 80),
+                  ElevatedButton(
+                    key: const ValueKey('target'),
+                    onPressed: onTarget,
+                    child: const Text('Target'),
+                  ),
+                  const SizedBox(height: 40),
+                  ElevatedButton(
+                    onPressed: onOther,
+                    child: const Text('Other'),
+                  ),
+                ],
+              ),
+            ),
+            Positioned.fill(child: TutorialOverlay(controller: controller)),
+          ],
+        ),
+      ),
+    );
+  }
+
+  testWidgets('locks unrelated controls but keeps the target usable',
+      (tester) async {
+    var targetTaps = 0;
+    var otherTaps = 0;
+    final controller = controllerFor(const [
+      TutorialStep(
+        id: 'lock',
+        title: 'Press the target',
+        body: 'only the highlighted control should react',
+        targetKey: 'target',
+        advance: TutorialAdvance.onContinue,
+      ),
+    ]);
+    await tester.pumpWidget(lockedApp(controller,
+        onTarget: () => targetTaps++, onOther: () => otherTaps++));
+    await pumpFrames(tester);
+
+    await tester.tap(find.text('Other'), warnIfMissed: false);
+    await pumpFrames(tester);
+    expect(otherTaps, 0, reason: 'dimmed controls must be blocked');
+
+    await tester.tap(find.text('Target'), warnIfMissed: false);
+    await pumpFrames(tester);
+    expect(targetTaps, 1, reason: 'the highlighted control stays interactive');
+  });
+
+  testWidgets('card never covers the highlighted target', (tester) async {
+    final controller = controllerFor(const [
+      TutorialStep(
+        id: 'place',
+        title: 'Placed card',
+        body: 'this explanation must not hide the control it explains',
+        targetKey: 'target',
+        advance: TutorialAdvance.onContinue,
+      ),
+    ]);
+    await tester.pumpWidget(lockedApp(controller,
+        onTarget: () {}, onOther: () {}));
+    await pumpFrames(tester);
+
+    final target = tester.getRect(find.byKey(const ValueKey('target')));
+    final body = tester.getRect(find.text(
+        'this explanation must not hide the control it explains'));
+    expect(target.overlaps(body), isFalse);
+  });
+
+  testWidgets('explains the result after the action, then continues',
+      (tester) async {
+    final controller = controllerFor(const [
+      TutorialStep(
+        id: 'action',
+        title: 'Export report',
+        body: 'press Export',
+        event: 'report:exported',
+        afterTitle: 'Exported',
+        afterBody: 'A PDF snapshot was written to your device storage.',
+      ),
+      TutorialStep(
+        id: 'next',
+        title: 'Next step',
+        body: 'after the explanation',
+        advance: TutorialAdvance.onContinue,
+        center: true,
+      ),
+    ]);
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(body: TutorialOverlay(controller: controller)),
+    ));
+    await pumpFrames(tester);
+    expect(find.text('Export report'), findsOneWidget);
+
+    controller.handleEvent('report:exported');
+    await pumpFrames(tester);
+    expect(find.text('Exported'), findsOneWidget);
+    expect(find.text('A PDF snapshot was written to your device storage.'),
+        findsOneWidget);
+    expect(find.text('Next step'), findsNothing,
+        reason: 'the tour must not skip the explanation');
+
+    await tester.tap(find.text('Continue'));
+    await pumpFrames(tester);
+    expect(find.text('Next step'), findsOneWidget);
+  });
+
+  testWidgets('missing target offers a retry instead of advancing',
+      (tester) async {
+    var finished = 0;
+    final controller = controllerFor(
+      const [
+        TutorialStep(
+          id: 'gone',
+          title: 'Gone control',
+          body: 'body',
+          targetKey: 'tour.does.not.exist',
+          advance: TutorialAdvance.onContinue,
+        ),
+        TutorialStep(
+          id: 'later',
+          title: 'Should not show',
+          body: 'body',
+          advance: TutorialAdvance.onContinue,
+          center: true,
+        ),
+      ],
+      finished: () => finished++,
+    );
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(body: TutorialOverlay(controller: controller)),
+    ));
+    await pumpFrames(tester);
+    await pumpFrames(tester);
+
+    expect(find.text('Not on this screen'), findsOneWidget);
+    expect(find.text('Retry'), findsOneWidget);
+    expect(find.text('Should not show'), findsNothing);
+    expect(finished, 0);
+  });
+
+  test('every tutorial target key exists in the application', () {
+    final declared = <String>{};
+    final dir = Directory('lib');
+    expect(dir.existsSync(), isTrue);
+    for (final entity in dir.listSync(recursive: true)) {
+      if (entity is! File || !entity.path.endsWith('.dart')) continue;
+      final text = entity.readAsStringSync();
+      for (final match
+          in RegExp(r"ValueKey\('([^']+)'\)").allMatches(text)) {
+        declared.add(match.group(1)!);
+      }
+    }
+
+    final flows = File('lib/features/tutorial/tutorial_flows.dart')
+        .readAsStringSync();
+    final targets = <String>{
+      for (final m
+          in RegExp(r"targetKey: '([^']+)'").allMatches(flows))
+        m.group(1)!,
+    };
+    for (final m in RegExp(r"allowedKeys: \[([^\]]*)\]").allMatches(flows)) {
+      for (final k in RegExp(r"'([^']+)'").allMatches(m.group(1)!)) {
+        targets.add(k.group(1)!);
+      }
+    }
+
+    final missing = targets
+        .where((t) => !t.contains(r'$') && !declared.contains(t))
+        .toList();
+    expect(missing, isEmpty,
+        reason: 'tutorial steps point at keys no widget declares');
+  });
+
+  test('mobile flows route tabs behind More through the More menu', () {
+    final steps = buildMainTutorialSteps(
+      tabUids: {'overview', 'inventory', 'sales', 'reports', 'settings'},
+      isDesktop: false,
+    );
+    final keys = steps.map((s) => s.targetKey).whereType<String>().toList();
+    expect(keys, contains('tour.more'));
+    expect(keys, contains('tour.more.reports'));
+    expect(steps.map((s) => s.event), contains('more:open'));
+  });
+}

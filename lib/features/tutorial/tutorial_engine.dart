@@ -55,6 +55,8 @@ class TutorialStep {
     this.allowMissingTarget = false,
     this.lockInteraction = true,
     this.center = false,
+    this.afterTitle,
+    this.afterBody,
   });
 
   final String id;
@@ -86,6 +88,11 @@ class TutorialStep {
 
   /// Show the card centred without highlighting a single control.
   final bool center;
+
+  /// Explains the result *after* the user performs [event]. The tour holds
+  /// here, shows what the action did, and only then offers Continue.
+  final String? afterTitle;
+  final String? afterBody;
 }
 
 /// Holds the flow position and turns application events into progress.
@@ -107,6 +114,7 @@ class TutorialController extends ChangeNotifier {
 
   int _index;
   bool _active = true;
+  bool _showingResult = false;
 
   TutorialStep get step => steps[_index];
   int get index => _index;
@@ -115,6 +123,9 @@ class TutorialController extends ChangeNotifier {
   bool get isLast => _index >= steps.length - 1;
   bool get canGoBack => _index > 0;
   bool get isWaiting => step.advance == TutorialAdvance.onEvent;
+
+  /// True while the "what just happened" card for an action is on screen.
+  bool get isShowingResult => _showingResult;
 
   void next() {
     if (!_active) return;
@@ -152,8 +163,22 @@ class TutorialController extends ChangeNotifier {
   /// Only the application can complete a waiting step, and only with the
   /// event the step declared.
   void handleEvent(String event) {
-    if (!_active) return;
-    if (event == step.event) next();
+    if (!_active || _showingResult) return;
+    if (event != step.event) return;
+    if (step.afterBody != null) {
+      // The action really ran: explain its result before moving on.
+      _showingResult = true;
+      notifyListeners();
+      return;
+    }
+    next();
+  }
+
+  /// Dismisses the post-action explanation and continues the tour.
+  void closeResult() {
+    if (!_active || !_showingResult) return;
+    _showingResult = false;
+    next();
   }
 
   void finish() {
@@ -172,6 +197,7 @@ class TutorialController extends ChangeNotifier {
   }
 
   void _changed() {
+    _showingResult = false;
     notifyListeners();
     onStepChanged(_index);
   }
@@ -192,7 +218,10 @@ class _TutorialOverlayState extends State<TutorialOverlay>
     with SingleTickerProviderStateMixin, WidgetsBindingObserver {
   final GlobalKey _overlayKey = GlobalKey();
   Rect? _rect;
+  Rect? _fromRect;
+  int _rectEpoch = 0;
   List<Rect> _allowedRects = const [];
+  List<Rect> _neighbours = const [];
   String? _missingKey;
   Timer? _timer;
   bool _scrolledIntoView = false;
@@ -242,12 +271,16 @@ class _TutorialOverlayState extends State<TutorialOverlay>
     _scrolledIntoView = false;
     _isScrollingToTarget = false;
     _missingFrames = 0;
+    // Remember where the previous highlight was so the next one can move
+    // straight to its final position instead of flashing in between.
+    _fromRect = _rect;
     if (mounted) {
       setState(() {
         _missingKey = null;
         if (_step.targetKey == null || _step.center) {
           _rect = null;
           _allowedRects = const [];
+          _neighbours = const [];
         }
       });
     }
@@ -319,14 +352,96 @@ class _TutorialOverlayState extends State<TutorialOverlay>
     return MediaQuery.sizeOf(context);
   }
 
+  /// True when the widget is painted at its current position: not offstage and
+  /// not inside an inactive [IndexedStack] tab. A plain tree search finds
+  /// controls of tabs that are not on screen, which made the tour point at
+  /// invisible widgets and report a missing target on the visible tab.
+  bool _isPainted(RenderObject box) {
+    bool offstage = false;
+    RenderObject? current = box;
+    while (current != null) {
+      if (current is RenderOffstage && current.offstage) offstage = true;
+      current = current.parent;
+    }
+    if (offstage) return false;
+
+    current = box.parent;
+    while (current != null) {
+      if (current is RenderIndexedStack) {
+        final activeIndex = current.index ?? 0;
+        RenderObject? activeChild;
+        var i = 0;
+        current.visitChildren((child) {
+          if (i == activeIndex) activeChild = child;
+          i++;
+        });
+        RenderObject? walker = box;
+        while (walker != null && !identical(walker, current)) {
+          if (identical(walker, activeChild)) break;
+          walker = walker.parent;
+        }
+        if (walker == null || identical(walker, current)) {
+          return false; // It belongs to a tab that is not the visible one.
+        }
+      }
+      current = current.parent;
+    }
+    return true;
+  }
+
+  /// Sibling controls around the target, so the card does not cover the other
+  /// buttons the user needs to read (Export next to Filter, for example).
+  List<Rect> _siblingRects(Element element, Rect target) {
+    final parent = element.renderObject?.parent;
+    if (parent == null) return const [];
+    final size = _overlaySize();
+    final rects = <Rect>[];
+    parent.visitChildren((child) {
+      if (rects.length >= 12) return;
+      if (child is! RenderBox ||
+          !child.attached ||
+          !child.hasSize ||
+          child.size.isEmpty) {
+        return;
+      }
+      final r = _rectInOverlay(child);
+      if (r == null) return;
+      if (r.inflate(4).contains(target.center)) return; // wraps the target
+      if (r.width * r.height > size.width * size.height * 0.7) return;
+      rects.add(r);
+    });
+    return rects;
+  }
+
+  void _scrollTo(Element element) {
+    _scrolledIntoView = true;
+    _isScrollingToTarget = true;
+    unawaited(
+      Scrollable.ensureVisible(
+        element,
+        alignment: 0.35,
+        duration: const Duration(milliseconds: 220),
+      ).catchError((Object _) {}).whenComplete(() {
+        _isScrollingToTarget = false;
+        if (mounted) {
+          WidgetsBinding.instance.addPostFrameCallback((_) => _measure());
+        }
+      }),
+    );
+  }
+
   void _measure() {
     if (!mounted || _isScrollingToTarget) return;
     final key = _step.targetKey;
     if (key == null || _step.center) {
-      if (_rect != null || _missingKey != null || _allowedRects.isNotEmpty) {
+      if (_rect != null ||
+          _missingKey != null ||
+          _allowedRects.isNotEmpty ||
+          _neighbours.isNotEmpty) {
         setState(() {
           _rect = null;
           _allowedRects = const [];
+          _neighbours = const [];
           _missingKey = null;
         });
       }
@@ -336,28 +451,41 @@ class _TutorialOverlayState extends State<TutorialOverlay>
     final element = _elementFor(key);
     final renderObject = element?.renderObject;
     final size = _overlaySize();
+    final rect = renderObject is RenderBox ? _rectInOverlay(renderObject) : null;
+    final usable = element != null &&
+        renderObject is RenderBox &&
+        rect != null &&
+        rect.width > 0 &&
+        rect.height > 0 &&
+        _isPainted(renderObject);
 
-    if (element == null || renderObject is! RenderBox) {
+    if (!usable) {
       _missingFrames++;
-      // Allow 2 layout frames before declaring missing so page/dialog transitions
-      // never flash "Not on this screen".
-      if (_missingFrames < 2) return;
-
+      if (element != null && !_scrolledIntoView) {
+        _scrollTo(element);
+        return;
+      }
+      // Let a route/dialog transition settle before declaring the control gone.
+      if (_missingFrames < 3) return;
       if (_step.allowMissingTarget) {
-        if (_rect != null || _missingKey != null) {
+        if (_rect != null ||
+            _missingKey != null ||
+            _allowedRects.isNotEmpty ||
+            _neighbours.isNotEmpty) {
           setState(() {
             _rect = null;
             _allowedRects = const [];
+            _neighbours = const [];
             _missingKey = null;
           });
         }
         return;
       }
-
       if (_missingKey != key || _rect != null) {
         setState(() {
           _rect = null;
           _allowedRects = const [];
+          _neighbours = const [];
           _missingKey = key;
         });
       }
@@ -365,29 +493,13 @@ class _TutorialOverlayState extends State<TutorialOverlay>
     }
 
     _missingFrames = 0;
-    final rect = _rectInOverlay(renderObject);
-    if (rect == null) return;
 
-    final visible = rect.top >= 20 &&
-        rect.bottom <= size.height - 20 &&
+    final fullyVisible = rect.top >= 8 &&
+        rect.bottom <= size.height - 8 &&
         rect.left >= 0 &&
         rect.right <= size.width;
-
-    if (!visible && !_scrolledIntoView) {
-      _scrolledIntoView = true;
-      _isScrollingToTarget = true;
-      unawaited(
-        Scrollable.ensureVisible(
-          element,
-          alignment: 0.35,
-          duration: const Duration(milliseconds: 220),
-        ).catchError((Object _) {}).whenComplete(() {
-          _isScrollingToTarget = false;
-          if (mounted) {
-            WidgetsBinding.instance.addPostFrameCallback((_) => _measure());
-          }
-        }),
-      );
+    if (!fullyVisible && !_scrolledIntoView) {
+      _scrollTo(element);
       return;
     }
 
@@ -396,15 +508,21 @@ class _TutorialOverlayState extends State<TutorialOverlay>
       final r = _rectForKey(k);
       if (r != null) extraRects.add(r);
     }
+    final neighbours = _siblingRects(element, rect);
 
     if (!_rectClose(_rect, rect) ||
         _missingKey != null ||
         !_rectsEqual(_allowedRects, extraRects)) {
+      _fromRect = _rect;
+      _rectEpoch++;
       setState(() {
         _rect = rect;
         _allowedRects = extraRects;
+        _neighbours = neighbours;
         _missingKey = null;
       });
+    } else if (neighbours.length != _neighbours.length) {
+      setState(() => _neighbours = neighbours);
     }
   }
 
@@ -430,24 +548,27 @@ class _TutorialOverlayState extends State<TutorialOverlay>
     final isDark = theme.brightness == Brightness.dark;
     final reduceMotion = MediaQuery.maybeDisableAnimationsOf(context) ?? false;
     final screen = MediaQuery.sizeOf(context);
-    final targetRect = _step.center ? null : _rect;
-    final missing =
-        _step.targetKey != null && !_step.allowMissingTarget && _missingKey != null;
+    final resultMode = _controller.isShowingResult;
+    final targetRect = (_step.center || resultMode) ? null : _rect;
+    final missing = _step.targetKey != null &&
+        !_step.allowMissingTarget &&
+        _missingKey != null;
     final cardWidth = math.min(350.0, screen.width - 24);
+    final dimAlpha = isDark ? 0.90 : 0.80;
 
-    final card = _buildCard(context, isDark, missing, cardWidth);
-    final dimAlpha = isDark ? 0.84 : 0.72;
+    // Locking always uses the resolved rect, never the animating one, so a
+    // control can never be clickable at an old position.
+    final holeRects = <Rect>[
+      if (targetRect != null) targetRect.inflate(8),
+      for (final r in _allowedRects) r.inflate(6),
+    ];
 
-    Widget buildBackdrop(Rect? animatedRect) {
-      final holeRects = <Rect>[
-        if (animatedRect != null) animatedRect.inflate(8),
-        for (final r in _allowedRects) r.inflate(6),
-      ];
+    Widget buildBackdrop(Rect? paintedRect) {
       final painter = AnimatedBuilder(
         animation: _pulseController,
         builder: (_, __) => CustomPaint(
           painter: _SpotlightPainter(
-            rect: animatedRect,
+            rect: paintedRect,
             extraRects: _allowedRects,
             dim: Colors.black.withValues(alpha: dimAlpha),
             accent: AppColors.secondary,
@@ -460,20 +581,28 @@ class _TutorialOverlayState extends State<TutorialOverlay>
           : IgnorePointer(child: painter);
     }
 
-    final List<Widget> children = [
+    final children = <Widget>[
       Positioned.fill(
         child: targetRect == null
             ? buildBackdrop(null)
             : TweenAnimationBuilder<Rect?>(
-                tween: RectTween(begin: targetRect, end: targetRect),
+                key: ValueKey<int>(_rectEpoch),
+                tween: RectTween(
+                  begin: _fromRect ?? targetRect,
+                  end: targetRect,
+                ),
                 duration: reduceMotion
                     ? Duration.zero
-                    : const Duration(milliseconds: 200),
+                    : const Duration(milliseconds: 220),
                 curve: Curves.easeOutCubic,
                 builder: (_, animatedRect, __) => buildBackdrop(animatedRect),
               ),
       ),
     ];
+
+    final card = resultMode
+        ? _buildResultCard(context, isDark, cardWidth)
+        : _buildCard(context, isDark, missing, cardWidth);
 
     if (targetRect == null) {
       children.add(
@@ -493,6 +622,7 @@ class _TutorialOverlayState extends State<TutorialOverlay>
             delegate: _SmartTooltipLayoutDelegate(
               target: targetRect,
               allowedRects: _allowedRects,
+              neighbours: _neighbours,
             ),
             child: SizedBox(width: cardWidth, child: card),
           ),
@@ -503,6 +633,105 @@ class _TutorialOverlayState extends State<TutorialOverlay>
     return Material(
       type: MaterialType.transparency,
       child: Stack(key: _overlayKey, children: children),
+    );
+  }
+
+  /// Shown right after the user performs the taught action: what it did, in
+  /// the application's own terms, before the tour moves on.
+  Widget _buildResultCard(BuildContext context, bool isDark, double width) {
+    final titleColor = isDark ? AppColors.textPrimary : const Color(0xFF0F172A);
+    final bodyColor = isDark ? const Color(0xFFB6C2D2) : const Color(0xFF475569);
+    final cardColor = isDark ? const Color(0xFF1B2434) : Colors.white;
+    final borderColor = isDark ? const Color(0xFF2C3A4F) : const Color(0xFFE2E8F0);
+    final step = _step;
+
+    return Container(
+      width: width,
+      constraints:
+          BoxConstraints(maxHeight: MediaQuery.sizeOf(context).height * 0.68),
+      decoration: BoxDecoration(
+        color: cardColor,
+        borderRadius: BorderRadius.circular(20),
+        border: Border.all(color: borderColor),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withValues(alpha: isDark ? 0.65 : 0.28),
+            blurRadius: 30,
+            offset: const Offset(0, 14),
+          ),
+        ],
+      ),
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.fromLTRB(18, 14, 18, 16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Row(
+              children: [
+                const Icon(Icons.check_circle_rounded,
+                    size: 18, color: AppColors.success),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Text(
+                    'Step ${_controller.index + 1} of ${_controller.total} · done',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w700,
+                      color: AppColors.success,
+                    ),
+                  ),
+                ),
+                TextButton(
+                  onPressed: _controller.finish,
+                  style: TextButton.styleFrom(
+                    minimumSize: const Size(40, 32),
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                    foregroundColor: bodyColor,
+                  ),
+                  child: const Text(
+                    'Skip tour',
+                    style:
+                        TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 4),
+            Text(
+              step.afterTitle ?? 'What just happened',
+              style: TextStyle(
+                fontSize: 17.5,
+                height: 1.25,
+                fontWeight: FontWeight.w800,
+                color: titleColor,
+                letterSpacing: -0.2,
+              ),
+            ),
+            const SizedBox(height: 6),
+            Text(
+              step.afterBody!,
+              style: TextStyle(fontSize: 13.5, height: 1.42, color: bodyColor),
+            ),
+            const SizedBox(height: 14),
+            Row(
+              children: [
+                const Spacer(),
+                FilledButton(
+                  onPressed: _controller.closeResult,
+                  style: FilledButton.styleFrom(
+                    backgroundColor: AppColors.secondary,
+                    minimumSize: const Size(96, 42),
+                  ),
+                  child: Text(_controller.isLast ? 'Finish' : 'Continue'),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
     );
   }
 
@@ -800,10 +1029,12 @@ class _SmartTooltipLayoutDelegate extends SingleChildLayoutDelegate {
   _SmartTooltipLayoutDelegate({
     required this.target,
     required this.allowedRects,
+    this.neighbours = const [],
   });
 
   final Rect target;
   final List<Rect> allowedRects;
+  final List<Rect> neighbours;
 
   @override
   BoxConstraints getConstraintsForChild(BoxConstraints constraints) {
@@ -823,6 +1054,7 @@ class _SmartTooltipLayoutDelegate extends SingleChildLayoutDelegate {
     final avoid = <Rect>[
       target.inflate(10),
       for (final r in allowedRects) r.inflate(8),
+      for (final r in neighbours) r.inflate(4),
     ];
 
     final left = Offset(
@@ -882,5 +1114,6 @@ class _SmartTooltipLayoutDelegate extends SingleChildLayoutDelegate {
   @override
   bool shouldRelayout(covariant _SmartTooltipLayoutDelegate oldDelegate) =>
       oldDelegate.target != target ||
-      oldDelegate.allowedRects.length != allowedRects.length;
+      oldDelegate.allowedRects.length != allowedRects.length ||
+      oldDelegate.neighbours.length != neighbours.length;
 }

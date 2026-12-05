@@ -262,6 +262,9 @@ List<TutorialStep> _addProductSteps(Set<String> tabUids, bool isDesktop,
         targetKey: 'tour.product.save',
         hint: 'The tour continues automatically once the product is saved.',
         event: 'product:saved',
+        afterTitle: 'Product saved',
+        afterBody:
+            'The product now exists in Inventory for this branch, with an opening batch carrying the quantity and expiry you entered. Stock counts, low-stock alerts and profit on future sales all read from it, and the save is written locally first so it survives a lost connection.',
       ),
       const TutorialStep(
         id: 'product_saved',
@@ -642,6 +645,9 @@ List<TutorialStep> _accountAndLogoutSteps() => const [
         hint: 'Tap the account button, or press Continue to read about it.',
         event: 'account:opened',
         advance: TutorialAdvance.onContinue,
+        afterTitle: 'Your account menu',
+        afterBody:
+            'From here you can open My Profile, change your password, check Billing & Subscription, switch appearance or language, and log out. Nothing on this menu changes shop data except ending this device session.',
       ),
       TutorialStep(
         id: 'account_profile_password',
