@@ -336,6 +336,22 @@ class TutorialExplainRegistry {
     ),
   };
 
+  /// One-line purpose of each sidebar section. Pressing any navigation item
+  /// explains where it takes the user, on every tab.
+  static const Map<String, String> tabPurpose = {
+    'overview': 'the dashboard: revenue, net profit, transaction count, low stock and expiry alerts for the period you pick',
+    'inventory': 'every product you stock, with its quantity, cost, price and batches, plus Add Product, Restock and Transfer',
+    'sales': 'the till (Point of Sale): search or scan a product, build a cart and take payment',
+    'transactions': 'every completed sale, its receipt, profit and refunds, and the export of your filtered history',
+    'purchases': 'supplier deliveries: what arrived, the unit cost, and whether it was paid or is still owed',
+    'debt': 'sales paid on credit, grouped by customer, where you record repayments',
+    'reports': 'daily, weekly or monthly business performance with PDF/Excel export',
+    'users': 'staff accounts and exactly what each employee may see and do',
+    'branches': 'your shop locations, each with its own stock and sales',
+    'audit': 'a log of who changed what, so you can trace stock and price edits',
+    'settings': 'shop profile, language, currency, theme and destructive account actions',
+  };
+
   static ControlExplanation? lookup(String? key) {
     if (key == null) return null;
     return all[key];

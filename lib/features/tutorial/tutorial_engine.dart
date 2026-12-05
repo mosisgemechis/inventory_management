@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
@@ -53,7 +54,7 @@ class TutorialStep {
     this.openTab,
     this.advance = TutorialAdvance.onEvent,
     this.allowMissingTarget = false,
-    this.lockInteraction = true,
+    this.lockInteraction = false,
     this.center = false,
     this.afterTitle,
     this.afterBody,
@@ -386,82 +387,89 @@ class _TutorialOverlayState extends State<TutorialOverlay>
     return true;
   }
 
-  /// Sibling controls around the target, so the card does not cover the other
-  /// buttons the user needs to read (Export next to Filter, for example).
-  List<Rect> _siblingRects(Element element, Rect target) {
-    final parent = element.renderObject?.parent;
-    if (parent == null) return const [];
+  /// Rects of every painted interactive control on this screen. The card is
+  /// placed where it covers none of them, so it can never hide the control it
+  /// explains, the tab bar, the notification bell or a dialog's own buttons.
+  List<Rect> _controlRects(Rect target) {
+    final root = WidgetsBinding.instance.rootElement;
+    if (root == null) return const [];
     final size = _overlaySize();
     final rects = <Rect>[];
-    parent.visitChildren((child) {
-      if (rects.length >= 12) return;
-      if (child is! RenderBox ||
-          !child.attached ||
-          !child.hasSize ||
-          child.size.isEmpty) {
+
+    void visit(Element element) {
+      if (rects.length >= 200) return;
+      final ro = element.renderObject;
+      if (ro is! RenderBox ||
+          !ro.attached ||
+          !ro.hasSize ||
+          ro.size.isEmpty) {
+        element.visitChildElements(visit);
         return;
       }
-      final r = _rectInOverlay(child);
-      if (r == null) return;
-      if (r.inflate(4).contains(target.center)) return; // wraps the target
-      if (r.width * r.height > size.width * size.height * 0.7) return;
-      rects.add(r);
-    });
+      if (!_isRenderObjectVisible(ro) || !_isPainted(ro)) return;
+      final widget = element.widget;
+      final isControl = widget is ButtonStyleButton ||
+          widget is IconButton ||
+          widget is InkWell ||
+          widget is ListTile ||
+          widget is TextField ||
+          widget is Switch ||
+          widget is Checkbox ||
+          widget is Radio ||
+          widget is Tab ||
+          widget is NavigationBar ||
+          widget is AppBar;
+      if (isControl) {
+        final r = _rectInOverlay(ro);
+        if (r != null &&
+            r.width > 4 &&
+            r.height > 4 &&
+            r.width * r.height < size.width * size.height * 0.45 &&
+            !r.inflate(4).contains(target.center)) {
+          rects.add(r);
+        }
+        if (widget is ButtonStyleButton || widget is IconButton) return;
+      }
+      element.visitChildElements(visit);
+    }
+
+    visit(root);
     return rects;
   }
 
-  /// Controls two levels around the target (toolbar actions, dialog buttons,
-  /// list rows). The card must never hide something the user is being taught.
-  List<Rect> _nearbyControlRects(Element element, Rect target) {
-    final size = _overlaySize();
-    final rects = <Rect>[];
-    Element? scope;
-    element.visitAncestorElements((ancestor) {
-      scope = ancestor;
-      return false; // stop at the immediate parent
-    });
-    for (var depth = 0; depth < 2 && scope != null; depth++) {
-      scope!.visitChildElements((child) {
-        void visit(Element node) {
-          if (rects.length >= 24) return;
-          final widget = node.widget;
-          final isControl = widget is ButtonStyleButton ||
-              widget is IconButton ||
-              widget is InkWell ||
-              widget is TextField ||
-              widget is ListTile ||
-              widget is Switch ||
-              widget is Checkbox ||
-              widget is Radio ||
-              widget is Chip;
-          if (isControl) {
-            final ro = node.renderObject;
-            if (ro is RenderBox &&
-                ro.attached &&
-                ro.hasSize &&
-                !ro.size.isEmpty) {
-              final r = _rectInOverlay(ro);
-              if (r != null &&
-                  !r.inflate(6).contains(target.center) &&
-                  r.width * r.height < size.width * size.height * 0.6) {
-                rects.add(r);
-              }
-            }
-            return; // do not descend into the control's own children
-          }
-          node.visitChildElements(visit);
-        }
-
-        visit(child);
-      });
-      Element? next;
-      scope!.visitAncestorElements((ancestor) {
-        next = ancestor;
+  /// The visible panel of the dialog the target lives in, if any. The Dialog
+  /// element itself is full-screen, so the largest non-full-screen descendant
+  /// box is used instead.
+  Rect? _dialogPanelRect(Element target) {
+    Element? dialog;
+    target.visitAncestorElements((ancestor) {
+      if (ancestor.widget is Dialog) {
+        dialog = ancestor;
         return false;
-      });
-      scope = next;
+      }
+      return true;
+    });
+    if (dialog == null) return null;
+    final size = _overlaySize();
+    Rect? panel;
+    void scan(Element element, int depth) {
+      if (depth > 4) return;
+      final ro = element.renderObject;
+      if (ro is RenderBox && ro.hasSize && !ro.size.isEmpty) {
+        final r = _rectInOverlay(ro);
+        if (r != null &&
+            r.width > 140 &&
+            r.height > 100 &&
+            r.width * r.height < size.width * size.height * 0.92) {
+          final area = r.width * r.height;
+          if (panel == null || area > panel!.width * panel!.height) panel = r;
+        }
+      }
+      element.visitChildElements((child) => scan(child, depth + 1));
     }
-    return rects;
+
+    dialog!.visitChildElements((child) => scan(child, 0));
+    return panel;
   }
 
   void _scrollTo(Element element) {
@@ -559,9 +567,13 @@ class _TutorialOverlayState extends State<TutorialOverlay>
       final r = _rectForKey(k);
       if (r != null) extraRects.add(r);
     }
+    // Every painted control on screen is an obstacle, so the card is placed
+    // where it covers none of them (tabs, bell, dialog actions, form fields).
     final neighbours = <Rect>[
-      ..._siblingRects(element, rect),
-      ..._nearbyControlRects(element, rect),
+      ..._controlRects(rect),
+      // A wizard or form inside a dialog is content, not a control: keep the
+      // card outside the dialog so its review section stays readable.
+      if (_dialogPanelRect(element) case final panel?) panel,
     ];
 
     if (!_rectClose(_rect, rect) ||
@@ -603,7 +615,9 @@ class _TutorialOverlayState extends State<TutorialOverlay>
     final reduceMotion = MediaQuery.maybeDisableAnimationsOf(context) ?? false;
     final screen = MediaQuery.sizeOf(context);
     final resultMode = _controller.isShowingResult;
-    final targetRect = (_step.center || resultMode) ? null : _rect;
+    // In result mode the rect is still used to keep the explanation clear of
+    // the control that was pressed and the dialog it opened.
+    final targetRect = _step.center ? null : _rect;
     final missing = _step.targetKey != null &&
         !_step.allowMissingTarget &&
         _missingKey != null;
@@ -624,7 +638,10 @@ class _TutorialOverlayState extends State<TutorialOverlay>
           painter: _SpotlightPainter(
             rect: paintedRect,
             extraRects: _allowedRects,
-            dim: Colors.black.withValues(alpha: dimAlpha),
+            // Unlocked steps only outline the control: the page under the
+            // tour is never dimmed, because the user has to read it.
+            dim: Colors.black
+                .withValues(alpha: _step.lockInteraction ? dimAlpha : 0.0),
             accent: AppColors.secondary,
             pulse: reduceMotion ? 0.0 : _pulseController.value,
           ),
@@ -660,24 +677,58 @@ class _TutorialOverlayState extends State<TutorialOverlay>
       ),
     ];
 
-    final card = resultMode
+    final rawCard = resultMode
         ? _buildResultCard(context, isDark, cardWidth)
         : _buildCard(context, isDark, missing, cardWidth);
+    final card = AnimatedSwitcher(
+      duration:
+          reduceMotion ? Duration.zero : const Duration(milliseconds: 180),
+      switchInCurve: Curves.easeOutCubic,
+      switchOutCurve: Curves.easeInCubic,
+      transitionBuilder: (child, animation) => FadeTransition(
+        opacity: animation,
+        child: ScaleTransition(
+          scale: Tween<double>(begin: 0.96, end: 1.0).animate(animation),
+          child: child,
+        ),
+      ),
+      child: KeyedSubtree(
+        key: ValueKey<String>('${_controller.index}_$resultMode'),
+        child: rawCard,
+      ),
+    );
 
     if (resultMode) {
-      children.add(
-        Positioned.fill(
-          child: SafeArea(
-            child: Align(
-              alignment: Alignment.bottomCenter,
-              child: Padding(
-                padding: const EdgeInsets.all(16),
-                child: SizedBox(width: cardWidth, child: card),
+      if (targetRect == null) {
+        children.add(
+          Positioned.fill(
+            child: SafeArea(
+              child: Align(
+                alignment: Alignment.bottomCenter,
+                child: Padding(
+                  padding: const EdgeInsets.all(16),
+                  child: SizedBox(width: cardWidth, child: card),
+                ),
               ),
             ),
           ),
-        ),
-      );
+        );
+      } else {
+        children.add(
+          Positioned.fill(
+            child: CustomSingleChildLayout(
+              delegate: _SmartTooltipLayoutDelegate(
+                target: targetRect,
+                allowedRects: const [],
+                neighbours: _neighbours,
+                topInset: MediaQuery.paddingOf(context).top + 56,
+                bottomInset: MediaQuery.paddingOf(context).bottom + 8,
+              ),
+              child: SizedBox(width: cardWidth, child: card),
+            ),
+          ),
+        );
+      }
     } else if (targetRect == null) {
       children.add(
         Positioned.fill(
@@ -697,6 +748,8 @@ class _TutorialOverlayState extends State<TutorialOverlay>
               target: targetRect,
               allowedRects: _allowedRects,
               neighbours: _neighbours,
+              topInset: MediaQuery.paddingOf(context).top + 56,
+              bottomInset: MediaQuery.paddingOf(context).bottom + 8,
             ),
             child: SizedBox(width: cardWidth, child: card),
           ),
@@ -720,6 +773,7 @@ class _TutorialOverlayState extends State<TutorialOverlay>
     final step = _step;
 
     return Container(
+      key: const ValueKey('tutorial.card'),
       width: width,
       constraints:
           BoxConstraints(maxHeight: MediaQuery.sizeOf(context).height * 0.68),
@@ -840,6 +894,7 @@ class _TutorialOverlayState extends State<TutorialOverlay>
         child: Material(
           color: Colors.transparent,
           child: Container(
+            key: const ValueKey('tutorial.card'),
             width: width,
             constraints:
                 BoxConstraints(maxHeight: MediaQuery.sizeOf(context).height * 0.68),
@@ -896,7 +951,18 @@ class _TutorialOverlayState extends State<TutorialOverlay>
                       ),
                     ],
                   ),
-                  const SizedBox(height: 4),
+                  const SizedBox(height: 6),
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(2),
+                    child: LinearProgressIndicator(
+                      value: (_controller.index + 1) / math.max(1, _controller.total),
+                      minHeight: 3,
+                      backgroundColor: borderColor.withValues(alpha: 0.45),
+                      valueColor: const AlwaysStoppedAnimation<Color>(
+                          AppColors.secondary),
+                    ),
+                  ),
+                  const SizedBox(height: 8),
                   Text(
                     missing ? 'Not on this screen' : step.title,
                     style: TextStyle(
@@ -940,7 +1006,7 @@ class _TutorialOverlayState extends State<TutorialOverlay>
                   const SizedBox(height: 14),
                   Row(
                     children: [
-                      if (_controller.canGoBack)
+                      if (_controller.canGoBack) ...[
                         TextButton(
                           onPressed: _controller.back,
                           style: TextButton.styleFrom(
@@ -949,48 +1015,66 @@ class _TutorialOverlayState extends State<TutorialOverlay>
                           ),
                           child: const Text('Back'),
                         ),
-                      const Spacer(),
-                      if (missing)
-                        FilledButton(
-                          onPressed: _measure,
-                          child: const Text('Retry'),
-                        )
-                      else if (_controller.isWaiting)
-                        Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            SizedBox(
-                              width: 14,
-                              height: 14,
-                              child: CircularProgressIndicator(
-                                strokeWidth: 2,
-                                color: AppColors.secondary.withValues(alpha: 0.8),
-                              ),
-                            ),
-                            const SizedBox(width: 8),
-                            const Text(
-                              'Waiting for you…',
-                              style: TextStyle(
-                                  fontSize: 12.5, fontWeight: FontWeight.w600),
-                            ),
-                          ],
-                        )
-                      else
-                        FilledButton(
-                          onPressed: _controller.next,
-                          style: FilledButton.styleFrom(
-                            backgroundColor: AppColors.secondary,
-                            minimumSize: const Size(96, 42),
-                          ),
-                          child: Text(_controller.isLast ? 'Finish' : 'Continue'),
-                        ),
-                      if (missing) ...[
                         const SizedBox(width: 8),
-                        TextButton(
-                          onPressed: _controller.skipStep,
-                          child: const Text('Skip step'),
-                        ),
                       ],
+                      Expanded(
+                        child: Wrap(
+                          alignment: WrapAlignment.end,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          spacing: 8,
+                          runSpacing: 4,
+                          children: [
+                            if (missing) ...[
+                              FilledButton(
+                                onPressed: _measure,
+                                child: const Text('Retry'),
+                              ),
+                              TextButton(
+                                onPressed: _controller.skipStep,
+                                child: const Text('Skip step'),
+                              ),
+                            ] else if (_controller.isWaiting) ...[
+                              Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  SizedBox(
+                                    width: 14,
+                                    height: 14,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                      color: AppColors.secondary
+                                          .withValues(alpha: 0.8),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 8),
+                                  const Text(
+                                    'Waiting for you…',
+                                    style: TextStyle(
+                                        fontSize: 12.5,
+                                        fontWeight: FontWeight.w600),
+                                  ),
+                                ],
+                              ),
+                              if (_step.targetKey != null &&
+                                  _step.allowMissingTarget &&
+                                  _rect == null)
+                                TextButton(
+                                  onPressed: _controller.skipStep,
+                                  child: const Text('Skip step'),
+                                ),
+                            ] else
+                              FilledButton(
+                                onPressed: _controller.next,
+                                style: FilledButton.styleFrom(
+                                  backgroundColor: AppColors.secondary,
+                                  minimumSize: const Size(96, 42),
+                                ),
+                                child: Text(
+                                    _controller.isLast ? 'Finish' : 'Continue'),
+                              ),
+                          ],
+                        ),
+                      ),
                     ],
                   ),
                 ],
@@ -1114,11 +1198,15 @@ class _SmartTooltipLayoutDelegate extends SingleChildLayoutDelegate {
     required this.target,
     required this.allowedRects,
     this.neighbours = const [],
+    this.topInset = 0,
+    this.bottomInset = 0,
   });
 
   final Rect target;
   final List<Rect> allowedRects;
   final List<Rect> neighbours;
+  final double topInset;
+  final double bottomInset;
 
   @override
   BoxConstraints getConstraintsForChild(BoxConstraints constraints) {
@@ -1133,7 +1221,11 @@ class _SmartTooltipLayoutDelegate extends SingleChildLayoutDelegate {
     const margin = 12.0;
     const gap = 14.0;
     final maxX = math.max(margin, size.width - childSize.width - margin);
-    final maxY = math.max(margin, size.height - childSize.height - margin);
+    final maxY =
+        math.max(margin, size.height - childSize.height - bottomInset);
+    final minY = math.min(math.max(margin, topInset), maxY);
+
+    double clampY(double v) => v.clamp(minY, maxY).toDouble();
 
     final avoid = <Rect>[
       target.inflate(10),
@@ -1143,19 +1235,19 @@ class _SmartTooltipLayoutDelegate extends SingleChildLayoutDelegate {
 
     final left = Offset(
       (target.left - gap - childSize.width).clamp(margin, maxX).toDouble(),
-      target.top.clamp(margin, maxY).toDouble(),
+      target.top.clamp(minY, maxY).toDouble(),
     );
     final right = Offset(
       (target.right + gap).clamp(margin, maxX).toDouble(),
-      target.top.clamp(margin, maxY).toDouble(),
+      target.top.clamp(minY, maxY).toDouble(),
     );
     final below = Offset(
       (target.center.dx - childSize.width / 2).clamp(margin, maxX).toDouble(),
-      (target.bottom + gap).clamp(margin, maxY).toDouble(),
+      clampY(target.bottom + gap),
     );
     final above = Offset(
       (target.center.dx - childSize.width / 2).clamp(margin, maxX).toDouble(),
-      (target.top - gap - childSize.height).clamp(margin, maxY).toDouble(),
+      clampY(target.top - gap - childSize.height),
     );
 
     final spaceLeft = target.left - margin;
@@ -1198,6 +1290,8 @@ class _SmartTooltipLayoutDelegate extends SingleChildLayoutDelegate {
   @override
   bool shouldRelayout(covariant _SmartTooltipLayoutDelegate oldDelegate) =>
       oldDelegate.target != target ||
-      oldDelegate.allowedRects.length != allowedRects.length ||
-      oldDelegate.neighbours.length != neighbours.length;
+      oldDelegate.topInset != topInset ||
+      oldDelegate.bottomInset != bottomInset ||
+      !listEquals(oldDelegate.allowedRects, allowedRects) ||
+      !listEquals(oldDelegate.neighbours, neighbours);
 }

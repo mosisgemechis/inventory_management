@@ -56,6 +56,7 @@ import '../subscription/subscription_screen.dart';
 import '../tutorial/tutorial_engine.dart';
 import '../tutorial/tutorial_flows.dart';
 import '../tutorial/control_explanations.dart';
+import '../tutorial/learning_guide.dart';
 
 class AdminDashboardScreen extends StatefulWidget {
   const AdminDashboardScreen({super.key});
@@ -85,6 +86,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
   /// advance on the real action. Completion is local, so it never syncs.
   TutorialController? _tutorial;
   OverlayEntry? _tutorialEntry;
+  OverlayEntry? _guideEntry;
   bool _onboardingChecked = false;
   int _tutorialStartIndex = 0;
   String? _lastTutorialTab;
@@ -152,6 +154,9 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
   @override
   void initState() {
     super.initState();
+    LearningModeService.instance.addListener(_syncGuideOverlay);
+    TutorialBridge.addListener(_onTutorialBridgeEvent);
+    WidgetsBinding.instance.addPostFrameCallback((_) => _syncGuideOverlay());
     final sw = Stopwatch()..start();
     _setFilter('Daily');
     // Cache common streams once.
@@ -252,6 +257,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
     _syncTutorialTab(steps[clampedStart]);
     setState(() => _tutorial = controller);
     _insertTutorialEntry();
+    _syncGuideOverlay();
   }
 
   void _syncTutorialTab(TutorialStep step) {
@@ -276,6 +282,43 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
     Overlay.of(context, rootOverlay: true).insert(_tutorialEntry!);
   }
 
+  /// Explains whatever the user presses, in Learning Mode or during the tour.
+  /// It never dims or blocks the app, so the user can wander off the script and
+  /// still be taught the control they actually chose.
+  void _syncGuideOverlay() {
+    if (!mounted) return;
+    final wanted = _tutorial != null || LearningModeService.instance.isActive;
+    if (!wanted) {
+      _guideEntry?.remove();
+      _guideEntry = null;
+      return;
+    }
+    _insertGuideEntry();
+  }
+
+  void _insertGuideEntry() {
+    _guideEntry?.remove();
+    _guideEntry = OverlayEntry(
+      builder: (_) => LearningGuideOverlay(
+        section: _guideSectionLabel,
+        controller: _tutorial,
+      ),
+    );
+    Overlay.of(context, rootOverlay: true).insert(_guideEntry!);
+  }
+
+  String _guideSectionLabel() {
+    try {
+      final user = Provider.of<AuthService>(context, listen: false).user;
+      if (user == null) return 'this screen';
+      final items = _getSidebarItems(user);
+      if (_selectedIndex >= 0 && _selectedIndex < items.length) {
+        return items[_selectedIndex].label;
+      }
+    } catch (_) {}
+    return 'this screen';
+  }
+
   /// Dialogs are routes above the overlay, so re-insert the entry after each
   /// step change to keep the next hint on top of the page the user just opened.
   void _raiseTutorial() {
@@ -283,6 +326,8 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || _tutorialEntry == null) return;
       _insertTutorialEntry();
+      // Keep the press-explainer above the dialog the step just opened.
+      _syncGuideOverlay();
     });
   }
 
@@ -290,13 +335,19 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
   /// exact event advances, so unrelated taps can never move the tour along.
   void _tutorialEvent(String event) {
     _tutorial?.handleEvent(event);
+    _raiseTutorial();
   }
+
+  /// Any control anywhere can report what it just did; the explanation must
+  /// then sit above the dialog that control opened.
+  void _onTutorialBridgeEvent(String event) => _raiseTutorial();
 
   void _pauseTutorial(AppUser user, String moduleId) {
     final currentIndex = _tutorial?.index ?? _tutorialStartIndex;
     _tutorialEntry?.remove();
     _tutorialEntry = null;
     if (mounted) setState(() => _tutorial = null);
+    _syncGuideOverlay();
     if (moduleId == 'main_tour') {
       _tutorialStartIndex = currentIndex;
       unawaited(
@@ -308,6 +359,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
     _tutorialEntry?.remove();
     _tutorialEntry = null;
     if (mounted) setState(() => _tutorial = null);
+    _syncGuideOverlay();
     if (moduleId == 'main_tour') {
       _tutorialStartIndex = 0;
       unawaited(_db.saveSetting('onboarding_tour_done_${user.id}', '1'));
@@ -660,6 +712,10 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
 
   @override
   void dispose() {
+    LearningModeService.instance.removeListener(_syncGuideOverlay);
+    TutorialBridge.removeListener(_onTutorialBridgeEvent);
+    _guideEntry?.remove();
+    _guideEntry = null;
     _scannerController?.dispose();
     _searchInventoryC.dispose();
     _searchSalesC.dispose();

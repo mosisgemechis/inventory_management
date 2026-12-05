@@ -705,11 +705,21 @@ List<TutorialStep> _accountAndLogoutSteps() => const [
 
 List<TutorialStep> _subscriptionSteps() => const [
       TutorialStep(
+        id: 'sub_open_account',
+        title: 'Open your Account Menu',
+        body:
+            'Your active plan, limits, and Pro features live inside your Account Menu. Tap your profile avatar to open it.',
+        targetKey: 'tour.account.dropdown',
+        hint: 'Tap your profile avatar.',
+        event: 'account:opened',
+      ),
+      TutorialStep(
         id: 'settings_subscription',
         title: 'Plans & Subscription',
         body:
-            'Open your Account Menu here and choose Billing & Subscription to check your active plan, limits, and Pro features like Advanced Reports and multi-branch tools.',
-        targetKey: 'tour.account.dropdown',
+            'Choose Billing & Subscription to view your current plan, branch/staff limits, and upgrade options like Advanced Reports.',
+        targetKey: 'tour.account.subscription',
+        allowMissingTarget: true,
         advance: TutorialAdvance.onContinue,
       ),
     ];
