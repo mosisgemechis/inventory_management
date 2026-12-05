@@ -164,7 +164,10 @@ class TutorialController extends ChangeNotifier {
   /// event the step declared.
   void handleEvent(String event) {
     if (!_active || _showingResult) return;
-    if (event != step.event) return;
+    // A step may accept several outcomes (export saved or cancelled) so the
+    // user is never stranded on a step whose action ended differently.
+    final accepted = (step.event ?? '').split('|');
+    if (!accepted.contains(event)) return;
     if (step.afterBody != null) {
       // The action really ran: explain its result before moving on.
       _showingResult = true;

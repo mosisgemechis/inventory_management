@@ -478,10 +478,10 @@ List<TutorialStep> _transactionsSteps(Set<String> tabUids, bool isDesktop) => [
             'Exports your filtered sales history (items, quantities, prices, profit, payment status, and timestamps) to PDF or Excel (.xlsx). The file is saved to your device storage and its path is shown in a confirmation banner.',
         targetKey: 'tour.transactions.export',
         openTab: 'transactions',
-        event: 'transactions:exported',
-        afterTitle: 'Transaction history exported',
+        event: 'transactions:exported|transactions:export:cancelled',
+        afterTitle: 'Transaction history export',
         afterBody:
-            'The file contains the sales matching your current branch and date filter: items, quantities, prices, profit, payment status and timestamps. It is saved as PDF or Excel to your device storage and the banner shows where it was written.',
+            'If you saved it, the file contains the sales matching your current branch and date filter: items, quantities, prices, profit, payment status and timestamps. It is saved as PDF or Excel to your device storage and the banner shows where it was written.',
       ),
     ];
 
@@ -575,10 +575,10 @@ List<TutorialStep> _reportsSteps(Set<String> tabUids, bool isDesktop) => [
         targetKey: 'tour.reports.export',
         openTab: 'reports',
         allowMissingTarget: true,
-        event: 'report:exported',
-        afterTitle: 'Report exported',
+        event: 'report:exported|report:export:cancelled',
+        afterTitle: 'Report export',
         afterBody:
-            'The report you just exported contains revenue, net profit, order counts, top-selling products and debt totals for the period you selected. It was written as PDF or Excel (.xlsx) to your device storage, and the confirmation banner shows the exact file path.',
+            'If you saved it, the report contains revenue, net profit, order counts, top-selling products and debt totals for the period you selected. It was written as PDF or Excel (.xlsx) to your device storage, and the confirmation banner shows the exact file path.',
       ),
     ];
 

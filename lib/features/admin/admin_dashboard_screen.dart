@@ -6318,15 +6318,16 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                             outcome: 'Transactions exported to: $pathStr',
                           ));
                         }
-                      } else if (mounted &&
-                          pathStr == "Cancelled" &&
-                          LearningModeService.instance.isActive) {
+                      } else if (mounted && pathStr == "Cancelled") {
+                        TutorialBridge.emit('transactions:export:cancelled');
+                        if (LearningModeService.instance.isActive) {
                         unawaited(LearningModeService.instance.explain(
                           context,
                           'tour.transactions.export',
-                          outcome: 'Export was cancelled before saving.',
-                          outcomeIsError: true,
-                        ));
+                            outcome: 'Export was cancelled before saving.',
+                            outcomeIsError: true,
+                          ));
+                        }
                       }
                     } catch (e) {
                       rootScaffoldMessengerKey.currentState!.showSnackBar(
