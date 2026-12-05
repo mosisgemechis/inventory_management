@@ -9,6 +9,7 @@ Auth routes:
 """
 from typing import Optional
 from fastapi import APIRouter, Depends, Header, HTTPException, status
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
 import hashlib
@@ -267,9 +268,10 @@ def verify_email_otp(
 
 def _release_inactive_business_email(db: Session, email: str) -> None:
     """Frees an email still held by a deactivated business record."""
-    if not email:
+    clean = (email or "").strip().lower()
+    if not clean:
         return
-    stale = db.query(Business).filter(Business.email == email).all()
+    stale = db.query(Business).filter(func.lower(Business.email) == clean).all()
     for biz in stale:
         if not getattr(biz, "is_active", True):
             biz.email = f"deleted+{biz.id}@deleted.local"
@@ -436,8 +438,10 @@ def login_google(payload: OAuthGoogleRequest, db: Session = Depends(get_db)):
     """Authenticate via Google OAuth.
 
     The ID token is verified against Google's signing keys; the client-provided
-    email/name/google_id are never trusted. New identities get an *incomplete*
-    account and must finish onboarding before using the app.
+    email/name/google_id are never trusted. An email that already has an account
+    signs that account in (the Google identity is linked to it) instead of being
+    rejected: the user proved ownership of the address with Google as well.
+    New identities get an *incomplete* account and finish onboarding first.
     """
     configured_audiences = ",".join(
         [settings.GOOGLE_CLIENT_IDS, settings.GOOGLE_CLIENT_ID]
@@ -457,6 +461,54 @@ def login_google(payload: OAuthGoogleRequest, db: Session = Depends(get_db)):
     email = str(claims.get("email", "")).strip().lower()
     google_id = str(claims.get("sub", ""))
     display_name = (claims.get("name") or payload.name or email.split("@")[0]).strip()
+    if not email or not google_id:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Google did not return an email address for this account.",
+        )
+    email_verified = claims.get("email_verified") is True
+
+    def active_business(business_id: str) -> Business:
+        biz = db.query(Business).filter(Business.id == business_id).first()
+        if biz is None or not getattr(biz, "is_active", True):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="This business account is deactivated or deleted.",
+            )
+        return biz
+
+    def user_by_email() -> Optional[BackendUser]:
+        """The account that owns this address, active rows first."""
+        return (
+            db.query(BackendUser)
+            .join(Business, Business.id == BackendUser.business_id)
+            .filter(
+                func.lower(BackendUser.email) == email,
+                Business.is_active == True,  # noqa: E712
+            )
+            .order_by(BackendUser.is_active.desc())
+            .first()
+        )
+
+    def link_google_account(user: BackendUser, biz: Business) -> BackendUser:
+        if not email_verified:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    "Please verify your Google email address before linking it "
+                    "to your existing account."
+                ),
+            )
+        if not getattr(user, "is_active", True):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="This user account is suspended or disabled.",
+            )
+        user.oauth_provider = "google"
+        user.oauth_id = google_id
+        user.is_email_verified = True
+        db.flush()
+        return user
 
     try:
         user = (
@@ -464,56 +516,93 @@ def login_google(payload: OAuthGoogleRequest, db: Session = Depends(get_db)):
             .filter(
                 BackendUser.oauth_provider == "google",
                 BackendUser.oauth_id == google_id,
-                BackendUser.is_active == True,
+                BackendUser.is_active == True,  # noqa: E712
             )
             .first()
         )
 
-        if user is None:
-            # Never silently link or duplicate an existing password account.
-            existing_biz = identity_service.get_business_by_email(db, email)
-            existing_user = (
-                identity_service.get_user_by_email(db, existing_biz.id, email)
-                if existing_biz
-                else None
-            )
-            if existing_user is not None:
-                raise HTTPException(
-                    status_code=status.HTTP_409_CONFLICT,
-                    detail=(
-                        "An account with this email already exists. Sign in with your "
-                        "password, then connect Google from Account Security."
-                    ),
-                )
-
-            _release_inactive_business_email(db, email)
-
-            # Create an incomplete account: no password, no guessed business name.
-            biz = identity_service.create_business(
-                db,
-                name="",
-                email=email,
-                plain_password=str(uuid.uuid4()),
-            )
-            biz.onboarding_completed = False
-            identity_service.create_default_branch(db, biz.id)
-
-            user = BackendUser(
-                id=str(uuid.uuid4()),
-                business_id=biz.id,
-                name=display_name,
-                username=f"{email.split('@')[0]}-{uuid.uuid4().hex[:6]}",
-                email=email,
-                password_hash=None,
-                oauth_provider="google",
-                oauth_id=google_id,
-                role="admin",
-                created_at=datetime.now(timezone.utc),
-            )
-            db.add(user)
-            db.flush()
+        if user is not None:
+            biz = active_business(user.business_id)
         else:
-            biz = db.query(Business).filter(Business.id == user.business_id).first()
+            # Same verified email as an existing account: sign that account in.
+            # This is what makes "Continue with Google" work for people who
+            # registered with a password first.
+            existing_user = user_by_email()
+            if existing_user is not None:
+                biz = active_business(existing_user.business_id)
+                user = link_google_account(existing_user, biz)
+            else:
+                biz = identity_service.get_business_by_email(db, email)
+                if biz is not None:
+                    # The address is already a shop, but no user of that shop
+                    # uses it. Only an owner-less shop can take a new admin;
+                    # otherwise it belongs to someone else.
+                    active_count = (
+                        db.query(BackendUser)
+                        .filter(
+                            BackendUser.business_id == biz.id,
+                            BackendUser.is_active == True,  # noqa: E712
+                        )
+                        .count()
+                    )
+                    if active_count > 0:
+                        raise HTTPException(
+                            status_code=status.HTTP_409_CONFLICT,
+                            detail=(
+                                "This email is already used by another shop in GM "
+                                "Inventory. Sign in with that account's password, "
+                                "or use a different Google account."
+                            ),
+                        )
+                else:
+                    _release_inactive_business_email(db, email)
+
+                savepoint = db.begin_nested()
+                try:
+                    if biz is None:
+                        # Create an incomplete account: no password, no guessed
+                        # business name.
+                        biz = identity_service.create_business(
+                            db,
+                            name="",
+                            email=email,
+                            plain_password=str(uuid.uuid4()),
+                        )
+                        biz.onboarding_completed = False
+                        identity_service.create_default_branch(db, biz.id)
+
+                    user = BackendUser(
+                        id=str(uuid.uuid4()),
+                        business_id=biz.id,
+                        name=display_name,
+                        username=f"{email.split('@')[0]}-{uuid.uuid4().hex[:6]}",
+                        email=email,
+                        password_hash=None,
+                        oauth_provider="google",
+                        oauth_id=google_id,
+                        role="admin",
+                        is_email_verified=True,
+                        created_at=datetime.now(timezone.utc),
+                    )
+                    db.add(user)
+                    db.flush()
+                    savepoint.commit()
+                except IntegrityError:
+                    # A row with this email/identity appeared between the checks
+                    # (a retry, another device, or an older duplicate). Roll back
+                    # only this insert and sign in the account that owns it.
+                    savepoint.rollback()
+                    recovered = user_by_email()
+                    if recovered is None:
+                        raise HTTPException(
+                            status_code=status.HTTP_409_CONFLICT,
+                            detail=(
+                                "This email is already registered. Sign in with "
+                                "your password, or use a different Google account."
+                            ),
+                        )
+                    biz = active_business(recovered.business_id)
+                    user = link_google_account(recovered, biz)
 
         if biz is None or not getattr(biz, "is_active", True):
             raise HTTPException(
@@ -584,8 +673,8 @@ def login_google(payload: OAuthGoogleRequest, db: Session = Depends(get_db)):
         db.rollback()
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail="This email already belongs to an account. Sign in with your "
-            "password or use a different Google account.",
+            detail="This email is already registered. Sign in with your password, "
+            "or use a different Google account.",
         )
     except Exception:
         db.rollback()
@@ -1158,6 +1247,7 @@ def delete_account(
 
     # Free the identifiers: a permanent deletion means the person can sign up
     # again as a brand-new account with the same Google/email/username.
+    deleted_email = (user.email or "").strip().lower()
     user.email = f"deleted+{user.id}@deleted.local"
     user.username = f"deleted-{user.id}"
     user.oauth_id = None
@@ -1165,21 +1255,35 @@ def delete_account(
     user.deletion_token_hash = None
     user.deletion_token_expires_at = None
     user.security_revision = (user.security_revision or 1) + 1
-    remaining = (
+    remaining_users = (
         db.query(BackendUser)
         .filter(
             BackendUser.business_id == user.business_id,
             BackendUser.id != user.id,
             BackendUser.is_active == True,
         )
-        .count()
+        .all()
     )
-    if remaining == 0:
-        biz = db.query(Business).filter(Business.id == user.business_id).first()
+    biz = db.query(Business).filter(Business.id == user.business_id).first()
+    if len(remaining_users) == 0:
         if biz is not None:
             biz.is_active = False
             if (biz.email or "").strip().lower() != "":
                 biz.email = f"deleted+{biz.id}@deleted.local"
+    elif biz is not None and deleted_email and (biz.email or "").strip().lower() == deleted_email:
+        new_owner = next(
+            (u for u in remaining_users if (u.role or "").lower() in ("admin", "owner") and "@" in (u.email or "")),
+            None,
+        )
+        candidate_email = (new_owner.email or "").strip().lower() if new_owner else ""
+        taken = (
+            db.query(Business)
+            .filter(func.lower(Business.email) == candidate_email, Business.id != biz.id)
+            .first()
+            if candidate_email
+            else True
+        )
+        biz.email = candidate_email if (candidate_email and not taken) else f"transferred+{biz.id}@business.local"
     auth_service.revoke_all_business_tokens(db, user.business_id, reason="account_deleted")
     db.commit()
     return {"deleted": True, "message": "Your account has been deactivated."}
