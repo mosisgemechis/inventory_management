@@ -53,7 +53,9 @@ import '../../core/models/subscription_models.dart';
 import '../../core/services/feature_gating_service.dart';
 import '../../core/widgets/upgrade_modal.dart';
 import '../subscription/subscription_screen.dart';
-import '../onboarding/onboarding_tour.dart';
+import '../tutorial/tutorial_engine.dart';
+import '../tutorial/tutorial_flows.dart';
+import '../tutorial/control_explanations.dart';
 
 class AdminDashboardScreen extends StatefulWidget {
   const AdminDashboardScreen({super.key});
@@ -79,11 +81,13 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
   final InventoryRepository _repo = InventoryRepository();
   int _selectedIndex = 0;
 
-  /// First-run interactive walkthrough. Shown until the account finishes or
-  /// skips it; the flag is stored locally so it never syncs to another device.
-  bool _showOnboardingTour = false;
+  /// Interactive first-run tutorial: steps point at real controls and only
+  /// advance on the real action. Completion is local, so it never syncs.
+  TutorialController? _tutorial;
+  OverlayEntry? _tutorialEntry;
   bool _onboardingChecked = false;
-  String _onboardingShopName = '';
+  int _tutorialStartIndex = 0;
+  String? _lastTutorialTab;
   String _reportFilter = 'Daily';
   // Reports read a one-shot snapshot: a live query that never emits can then
   // never leave the tab spinning, and Refresh pulls a new snapshot.
@@ -171,7 +175,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
           _loadCurrency();
         });
         // Start the first-run tour once the dashboard has painted.
-        unawaited(_maybeStartOnboarding(user));
+        unawaited(_maybeStartTutorial(user));
         // Proactively generate expiry warnings and expired-product notifications
         _db.checkAndNotifyExpiry(user.shopId).catchError((_) {});
         // Self-heal the expiry cache from the batch ledger first (older writes
@@ -192,57 +196,293 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
     });
   }
 
-  /// Opens the first-run tour for an account that has never completed it.
-  Future<void> _maybeStartOnboarding(AppUser user) async {
+  /// Opens the interactive tutorial for an account that has never finished it,
+  /// resuming at the step it was left on.
+  Future<void> _maybeStartTutorial(AppUser user) async {
     if (_onboardingChecked) return;
     _onboardingChecked = true;
     try {
       final done = await _db.getSetting('onboarding_tour_done_${user.id}');
       if (done == '1' || !mounted) return;
-      final shopName = (await _db.getSetting('shopName')) ?? '';
+      _tutorialStartIndex =
+          int.tryParse(await _db.getSetting('onboarding_tour_step_${user.id}') ??
+                  '') ??
+              0;
       if (!mounted) return;
-      setState(() {
-        _onboardingShopName = shopName;
-        _showOnboardingTour = true;
-      });
+      _startTutorial(user);
     } catch (e) {
-      debugPrint('[ONBOARDING] could not start tour: $e');
+      debugPrint('[TUTORIAL] could not start: $e');
     }
   }
 
-  /// The tour switches to the real tab, so the step is learned by doing.
-  void _openOnboardingTab(String uid) {
+  /// Builds the flow for this account's own tabs and shows the overlay.
+  void _startTutorial(
+    AppUser user, {
+    List<TutorialStep>? customSteps,
+    String moduleId = 'main_tour',
+    int startIndex = 0,
+  }) {
+    final items = _getSidebarItems(user);
+    final steps = customSteps ??
+        buildMainTutorialSteps(
+          tabUids: items.map((it) => it.uid).toSet(),
+          isDesktop: MediaQuery.sizeOf(context).width > 900,
+        );
+    if (steps.isEmpty) return;
+    _tutorialEntry?.remove();
+    _tutorialEntry = null;
+    _lastTutorialTab = null;
+    final clampedStart = startIndex.clamp(0, steps.length - 1);
+    final controller = TutorialController(
+      steps: steps,
+      moduleId: moduleId,
+      startIndex: clampedStart,
+      onStepChanged: (index) {
+        if (moduleId == 'main_tour') {
+          _tutorialStartIndex = index;
+          unawaited(
+              _db.saveSetting('onboarding_tour_step_${user.id}', '$index'));
+        }
+        _syncTutorialTab(steps[index]);
+        _raiseTutorial();
+      },
+      onPaused: () => _pauseTutorial(user, moduleId),
+      onFinished: () => _closeTutorial(user, moduleId: moduleId),
+    );
+    _syncTutorialTab(steps[clampedStart]);
+    setState(() => _tutorial = controller);
+    _insertTutorialEntry();
+  }
+
+  void _syncTutorialTab(TutorialStep step) {
+    final targetTab = step.openTab;
+    if (targetTab == null || !mounted) return;
     final user = Provider.of<AuthService>(context, listen: false).user;
     if (user == null) return;
-    final index = _getSidebarItems(user).indexWhere((it) => it.uid == uid);
-    if (index >= 0) setState(() => _selectedIndex = index);
-  }
-
-  void _finishOnboarding() {
-    if (!mounted) return;
-    final user = Provider.of<AuthService>(context, listen: false).user;
-    setState(() => _showOnboardingTour = false);
-    if (user != null) unawaited(_persistOnboardingDone(user.id));
-  }
-
-  Future<void> _persistOnboardingDone(String uid) async {
-    try {
-      await _db.saveSetting('onboarding_tour_done_$uid', '1');
-    } catch (e) {
-      debugPrint('[ONBOARDING] could not save completion: $e');
+    final items = _getSidebarItems(user);
+    final idx = items.indexWhere((it) => it.uid == targetTab);
+    if (idx != -1 && _selectedIndex != idx) {
+      setState(() => _selectedIndex = idx);
     }
   }
 
-  /// The tour's scanner step: close the tour, show Point of Sale and open the
-  /// real camera scanner, so the permission and the scan button are learned by
-  /// doing instead of by reading.
-  Future<void> _onOnboardingTryScanner() async {
-    _openOnboardingTab('sales');
-    _finishOnboarding();
-    // Let the POS tab build before the scanner sheet covers it.
-    await Future<void>.delayed(const Duration(milliseconds: 350));
+  void _insertTutorialEntry() {
+    final controller = _tutorial;
+    if (controller == null) return;
+    _tutorialEntry?.remove();
+    _tutorialEntry = OverlayEntry(
+      builder: (_) => TutorialOverlay(controller: controller),
+    );
+    Overlay.of(context, rootOverlay: true).insert(_tutorialEntry!);
+  }
+
+  /// Dialogs are routes above the overlay, so re-insert the entry after each
+  /// step change to keep the next hint on top of the page the user just opened.
+  void _raiseTutorial() {
+    if (_tutorialEntry == null) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || _tutorialEntry == null) return;
+      _insertTutorialEntry();
+    });
+  }
+
+  /// The application reports a real interaction. Only the step waiting for this
+  /// exact event advances, so unrelated taps can never move the tour along.
+  void _tutorialEvent(String event) {
+    _tutorial?.handleEvent(event);
+  }
+
+  void _pauseTutorial(AppUser user, String moduleId) {
+    final currentIndex = _tutorial?.index ?? _tutorialStartIndex;
+    _tutorialEntry?.remove();
+    _tutorialEntry = null;
+    if (mounted) setState(() => _tutorial = null);
+    if (moduleId == 'main_tour') {
+      _tutorialStartIndex = currentIndex;
+      unawaited(
+          _db.saveSetting('onboarding_tour_step_${user.id}', '$currentIndex'));
+    }
+  }
+
+  void _closeTutorial(AppUser user, {String moduleId = 'main_tour'}) {
+    _tutorialEntry?.remove();
+    _tutorialEntry = null;
+    if (mounted) setState(() => _tutorial = null);
+    if (moduleId == 'main_tour') {
+      _tutorialStartIndex = 0;
+      unawaited(_db.saveSetting('onboarding_tour_done_${user.id}', '1'));
+      unawaited(_db.saveSetting('onboarding_tour_step_${user.id}', '0'));
+    } else {
+      unawaited(
+          _db.saveSetting('tutorial_done_${user.id}_$moduleId', '1'));
+    }
+  }
+
+  /// Replays the walkthrough from the start.
+  void _restartTutorial() {
+    final user = Provider.of<AuthService>(context, listen: false).user;
+    if (user == null) return;
+    _tutorialEntry?.remove();
+    _tutorialEntry = null;
+    _tutorialStartIndex = 0;
+    _startTutorial(user);
+  }
+
+  /// Opens the Learning & Tutorials Hub where users can resume, replay, or
+  /// launch any individual workflow tutorial.
+  Future<void> _openTutorialHub() async {
+    final user = Provider.of<AuthService>(context, listen: false).user;
+    if (user == null) return;
+    final items = _getSidebarItems(user);
+    final modules = buildTutorialModules(
+      tabUids: items.map((it) => it.uid).toSet(),
+      isDesktop: MediaQuery.sizeOf(context).width > 900,
+    );
+    final mainDone =
+        (await _db.getSetting('onboarding_tour_done_${user.id}')) == '1';
+    final mainStep = int.tryParse(
+            await _db.getSetting('onboarding_tour_step_${user.id}') ?? '') ??
+        0;
+    final completedIds = <String>{};
+    for (final m in modules) {
+      if ((await _db.getSetting('tutorial_done_${user.id}_${m.id}')) == '1') {
+        completedIds.add(m.id);
+      }
+    }
     if (!mounted) return;
-    await _launchScanner(_posBarcodeC);
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: true,
+      builder: (sheetCtx) {
+        final theme = Theme.of(sheetCtx);
+        final canResume = !mainDone && mainStep > 0;
+        return SafeArea(
+          child: ConstrainedBox(
+            constraints: BoxConstraints(
+              maxHeight: MediaQuery.sizeOf(sheetCtx).height * 0.82,
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(20, 4, 20, 12),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        'Interactive Tutorials',
+                        style: theme.textTheme.titleLarge
+                            ?.copyWith(fontWeight: FontWeight.w800),
+                      ),
+                      const SizedBox(height: 4),
+                      Text(
+                        'Learn GM Inventory hands-on with guided steps layered over the real app.',
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: AppColors.textSecondary,
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+                      Row(
+                        children: [
+                          if (canResume) ...[
+                            Expanded(
+                              child: FilledButton.icon(
+                                onPressed: () {
+                                  Navigator.pop(sheetCtx);
+                                  _startTutorial(user, startIndex: mainStep);
+                                },
+                                icon: const Icon(Icons.play_arrow_rounded),
+                                label: Text('Resume Tour (Step ${mainStep + 1})'),
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                          ],
+                          Expanded(
+                            child: OutlinedButton.icon(
+                              onPressed: () {
+                                Navigator.pop(sheetCtx);
+                                _restartTutorial();
+                              },
+                              icon: const Icon(Icons.replay_rounded),
+                              label: Text(
+                                  mainDone ? 'Replay Full Tour' : 'Start Full Tour'),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 8),
+                      AnimatedBuilder(
+                        animation: LearningModeService.instance,
+                        builder: (_, __) => SwitchListTile.adaptive(
+                          contentPadding: EdgeInsets.zero,
+                          value: LearningModeService.instance.isActive,
+                          onChanged: LearningModeService.instance.setActive,
+                          title: const Text(
+                            'Explore & Explain (Learning Mode)',
+                            style: TextStyle(
+                                fontSize: 13.5, fontWeight: FontWeight.w700),
+                          ),
+                          subtitle: const Text(
+                            'Tap Export, Delete, or Account actions to see what they do and their real results.',
+                            style: TextStyle(fontSize: 12),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const Divider(height: 1),
+                Flexible(
+                  child: ListView.separated(
+                    shrinkWrap: true,
+                    padding: const EdgeInsets.symmetric(vertical: 8),
+                    itemCount: modules.length,
+                    separatorBuilder: (_, __) => const Divider(height: 1),
+                    itemBuilder: (_, i) {
+                      final m = modules[i];
+                      final isDone = completedIds.contains(m.id);
+                      return ListTile(
+                        leading: CircleAvatar(
+                          backgroundColor: (isDone
+                                  ? AppColors.success
+                                  : AppColors.secondary)
+                              .withValues(alpha: 0.12),
+                          child: Icon(
+                            isDone ? Icons.check_rounded : m.icon,
+                            color: isDone
+                                ? AppColors.success
+                                : AppColors.secondary,
+                            size: 20,
+                          ),
+                        ),
+                        title: Text(
+                          m.title,
+                          style: const TextStyle(fontWeight: FontWeight.w700),
+                        ),
+                        subtitle: Text(m.subtitle),
+                        trailing: TextButton(
+                          onPressed: () {
+                            Navigator.pop(sheetCtx);
+                            _startTutorial(
+                              user,
+                              customSteps: m.steps,
+                              moduleId: m.id,
+                            );
+                          },
+                          child: Text(isDone ? 'Replay' : 'Start'),
+                        ),
+                      );
+                    },
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
   }
 
   void _setFilter(String type) {
@@ -705,28 +945,54 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
       floatingActionButton: _buildCorrectFAB(user, sidebarItems),
     );
 
-    if (!_showOnboardingTour) return scaffold;
-
     return Stack(
       children: [
         scaffold,
-        Positioned.fill(
-          child: OnboardingTour(
-            userName: user.fullName.isNotEmpty ? user.fullName : user.username,
-            shopName: _onboardingShopName,
-            isDesktop: desktop,
-            tabs: sidebarItems
-                .map((item) => OnboardingTab(
-                      uid: item.uid,
-                      label: item.label,
-                      icon: item.icon,
-                    ))
-                .toList(),
-            onOpenTab: _openOnboardingTab,
-            onAddFirstProduct: () => _showAddItemDialog(user),
-            onTryScanner: _onOnboardingTryScanner,
-            onFinished: _finishOnboarding,
-          ),
+        AnimatedBuilder(
+          animation: LearningModeService.instance,
+          builder: (_, __) {
+            if (!LearningModeService.instance.isActive || _tutorial != null) {
+              return const SizedBox.shrink();
+            }
+            return Positioned(
+              bottom: 16,
+              left: 0,
+              right: 0,
+              child: Center(
+                child: Material(
+                  elevation: 6,
+                  borderRadius: BorderRadius.circular(999),
+                  color: AppColors.secondary,
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 14, vertical: 8),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const Icon(Icons.school_rounded,
+                            color: Colors.white, size: 16),
+                        const SizedBox(width: 8),
+                        const Text(
+                          'Learning Mode ON',
+                          style: TextStyle(
+                              color: Colors.white,
+                              fontWeight: FontWeight.w700,
+                              fontSize: 12.5),
+                        ),
+                        const SizedBox(width: 8),
+                        InkWell(
+                          onTap: () =>
+                              LearningModeService.instance.setActive(false),
+                          child: const Icon(Icons.close_rounded,
+                              color: Colors.white, size: 16),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            );
+          },
         ),
       ],
     );
@@ -891,7 +1157,8 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
       actions: [
         // Mobile has no room for the desktop date card, so the connection
         // dot sits directly in the app bar.
-        const Center(child: ConnectionStatusIndicator()),
+        const Center(
+            child: ConnectionStatusIndicator(key: ValueKey('tour.blinker'))),
         const SizedBox(width: 6),
         ConstrainedBox(
           // Keep the chip inside the toolbar on narrow phones as well.
@@ -902,9 +1169,15 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
           child: _buildBranchSelector(user),
         ),
         const SizedBox(width: 4),
+        IconButton(
+          key: const ValueKey('tour.help'),
+          icon: const Icon(Icons.help_outline_rounded),
+          tooltip: 'Interactive tutorials',
+          onPressed: _openTutorialHub,
+        ),
         _buildNotificationBadge(user),
         const SizedBox(width: 4),
-        const AccountDropdown(),
+        const AccountDropdown(key: ValueKey('tour.account.dropdown')),
         const SizedBox(width: 8),
       ],
     );
@@ -971,11 +1244,17 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                         const Icon(Icons.calendar_month_rounded,
                             size: 18, color: AppColors.textSecondary),
                         const SizedBox(width: 8),
-                        Text(DateFormat('MMM d, yyyy').format(DateTime.now()),
-                            style:
-                                const TextStyle(fontWeight: FontWeight.w600)),
+                        Flexible(
+                          child: Text(
+                            DateFormat('MMM d, yyyy').format(DateTime.now()),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(fontWeight: FontWeight.w600),
+                          ),
+                        ),
                         const SizedBox(width: 10),
-                        const ConnectionStatusIndicator(),
+                        const ConnectionStatusIndicator(
+                            key: ValueKey('tour.blinker')),
                       ],
                     ),
                   ),
@@ -984,9 +1263,15 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                 // ── Branch Selector ──
                 _buildBranchSelector(user),
                 const SizedBox(width: 16),
+                IconButton(
+                  key: const ValueKey('tour.help'),
+                  icon: const Icon(Icons.help_outline_rounded),
+                  tooltip: 'Interactive tutorials',
+                  onPressed: _openTutorialHub,
+                ),
                 _buildNotificationBadge(user),
                 const SizedBox(width: 8),
-                const AccountDropdown(),
+                const AccountDropdown(key: ValueKey('tour.account.dropdown')),
               ],
             ),
           ),
@@ -1252,6 +1537,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
           badgeContent: Text('$delCount',
               style: const TextStyle(color: Colors.white, fontSize: 10)),
           child: IconButton(
+            key: const ValueKey('tour.bell'),
             icon: const Icon(Icons.notifications_none_rounded),
             tooltip: 'Open notifications',
             onPressed: () => _showNotificationsPanel(user, all),
@@ -1299,6 +1585,13 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
     final items = _getSidebarItems(user);
     final safeIndex = _selectedIndex < items.length ? _selectedIndex : 0;
     _activatedTabs.add(items[safeIndex].uid);
+    final activeUid = items[safeIndex].uid;
+    if (_tutorial != null && activeUid != _lastTutorialTab) {
+      _lastTutorialTab = activeUid;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _tutorialEvent('tab:$activeUid');
+      });
+    }
 
     return IndexedStack(
       index: safeIndex,
@@ -1597,6 +1890,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                   padding: EdgeInsets.all(isMobile ? 16 : 32),
                   children: [
                     GridView.builder(
+                      key: const ValueKey('tour.home.kpis'),
                       gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
                         crossAxisCount: isMobile ? 2 : 4,
                         mainAxisSpacing: isMobile ? 12 : 24,
@@ -1924,6 +2218,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                 children: [
                   const Spacer(),
                   ElevatedButton.icon(
+                    key: const ValueKey('tour.users.add'),
                     onPressed: () => _showCreateUserDialog(adminUser),
                     icon: const Icon(Icons.person_add_outlined, size: 16),
                     label: const Text("Add Account",
@@ -2471,6 +2766,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                 children: [
                   const Spacer(),
                   ElevatedButton.icon(
+                    key: const ValueKey('tour.branches.add'),
                     onPressed: () => _showAddBranchDialog(user.shopId),
                     icon: const Icon(Icons.add_location_alt_outlined, size: 16),
                     label: const Text("New Branch",
@@ -2748,6 +3044,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
             children: [
               Expanded(
                 child: ElevatedButton.icon(
+                  key: const ValueKey('tour.inventory.newProduct'),
                   onPressed: () => _showAddItemDialog(user),
                   icon: const Icon(Icons.add, size: 20),
                   label: const Text("New Product"),
@@ -2826,6 +3123,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
             children: [
               Expanded(
                 child: TextField(
+                  key: const ValueKey('tour.pos.search'),
                   controller: _posBarcodeC,
                   onChanged: (v) => _handlePOSSearch(v, user),
                   decoration: InputDecoration(
@@ -2901,6 +3199,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                 return const Center(child: Text('No products found.'));
 
               return GridView.builder(
+                key: const ValueKey('tour.pos.grid'),
                 padding: const EdgeInsets.fromLTRB(24, 16, 24, 100),
                 gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
                   maxCrossAxisExtent: 180,
@@ -2986,6 +3285,9 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                           children: [
                             Expanded(
                               child: TextButton.icon(
+                                key: i == 0
+                                    ? const ValueKey('tour.pos.addCart')
+                                    : null,
                                 label: const Text("Add",
                                     style: TextStyle(
                                         fontSize: 10,
@@ -3009,6 +3311,9 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                             const SizedBox(width: 4),
                             Expanded(
                               child: TextButton.icon(
+                                key: i == 0
+                                    ? const ValueKey('tour.pos.quickSell')
+                                    : null,
                                 label: const Text("Sell",
                                     style: TextStyle(
                                         fontSize: 10,
@@ -3056,6 +3361,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
         width: double.infinity,
         height: 56,
         child: ElevatedButton(
+          key: const ValueKey('tour.pos.checkout'),
           onPressed: _showCartOverlay,
           style: ElevatedButton.styleFrom(
             backgroundColor: AppColors.secondary,
@@ -3462,6 +3768,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                     children: [
                       Expanded(
                         child: TextField(
+                          key: const ValueKey('tour.purchases.search'),
                           controller: _searchPurchasesC,
                           onChanged: (_) => setState(() {}),
                           decoration: InputDecoration(
@@ -3484,6 +3791,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                         mainAxisSize: MainAxisSize.min,
                         children: [
                           ElevatedButton.icon(
+                            key: const ValueKey('tour.purchases.add'),
                             onPressed: () => _showGlobalRestockSearchDialog(
                                 user,
                                 isForPurchase: true),
@@ -3500,6 +3808,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                           ),
                           const SizedBox(width: 12),
                           ElevatedButton.icon(
+                            key: const ValueKey('tour.purchases.newPurchase'),
                             onPressed: () => _showAdminPurchaseDialog(user),
                             icon: const Icon(Icons.receipt_rounded, size: 16),
                             label: const Text('Add Purchase',
@@ -4997,6 +5306,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                   runSpacing: 12,
                   children: [
                     SegmentedButton<String>(
+                      key: const ValueKey('tour.reports.filters'),
                       segments: [
                         const ButtonSegment(
                             value: 'Daily',
@@ -5047,6 +5357,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                     ),
                     if (canViewAdvancedReports)
                       PopupMenuButton<String>(
+                        key: const ValueKey('tour.reports.export'),
                         onSelected: (val) async {
                           LoadingOverlay.show(context);
                           try {
@@ -5068,6 +5379,15 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                                         content: Text(
                                             'No data for selected period.'),
                                         backgroundColor: AppColors.warning));
+                                if (LearningModeService.instance.isActive) {
+                                  unawaited(LearningModeService.instance.explain(
+                                    context,
+                                    'tour.reports.export',
+                                    outcome:
+                                        'No sales matched the selected date range, so no file was generated.',
+                                    outcomeIsError: true,
+                                  ));
+                                }
                               }
                               return;
                             }
@@ -5397,6 +5717,16 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                                       backgroundColor: pathStr == 'Cancelled'
                                           ? AppColors.warning
                                           : AppColors.success));
+                              if (LearningModeService.instance.isActive) {
+                                unawaited(LearningModeService.instance.explain(
+                                  context,
+                                  'tour.reports.export',
+                                  outcome: pathStr == 'Cancelled'
+                                      ? 'Export was cancelled before saving.'
+                                      : 'Report saved to: $pathStr',
+                                  outcomeIsError: pathStr == 'Cancelled',
+                                ));
+                              }
                             }
                           } catch (e) {
                             if (mounted) {
@@ -5825,6 +6155,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
         final allSales = snap.data ?? [];
 
         return ListView(
+          key: const ValueKey('tour.transactions.list'),
           padding: const EdgeInsets.fromLTRB(24, 8, 24, 24),
           children: [
             // The tab title lives in the app shell header; only actions stay here.
@@ -5832,6 +6163,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
               mainAxisAlignment: MainAxisAlignment.end,
               children: [
                 PopupMenuButton<String>(
+                  key: const ValueKey('tour.transactions.export'),
                   icon: Container(
                     padding: const EdgeInsets.all(10),
                     decoration: BoxDecoration(
@@ -5861,6 +6193,15 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                             const SnackBar(
                                 content: Text('No data for selected period.'),
                                 backgroundColor: AppColors.warning));
+                        if (LearningModeService.instance.isActive && mounted) {
+                          unawaited(LearningModeService.instance.explain(
+                            context,
+                            'tour.transactions.export',
+                            outcome:
+                                'No transactions matched the current branch and date filter.',
+                            outcomeIsError: true,
+                          ));
+                        }
                         return;
                       }
 
@@ -5961,6 +6302,22 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                             SnackBar(
                                 content: Text("Export saved: $pathStr"),
                                 backgroundColor: AppColors.success));
+                        if (LearningModeService.instance.isActive) {
+                          unawaited(LearningModeService.instance.explain(
+                            context,
+                            'tour.transactions.export',
+                            outcome: 'Transactions exported to: $pathStr',
+                          ));
+                        }
+                      } else if (mounted &&
+                          pathStr == "Cancelled" &&
+                          LearningModeService.instance.isActive) {
+                        unawaited(LearningModeService.instance.explain(
+                          context,
+                          'tour.transactions.export',
+                          outcome: 'Export was cancelled before saving.',
+                          outcomeIsError: true,
+                        ));
                       }
                     } catch (e) {
                       rootScaffoldMessengerKey.currentState!.showSnackBar(
@@ -6636,6 +6993,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
           child: Column(
             children: [
               ListTile(
+                key: const ValueKey('tour.settings.profile'),
                 leading: const BusinessLogo(size: 32),
                 title: const Text("Shop Profile"),
                 subtitle: const Text("Update business details and logo"),
@@ -6661,6 +7019,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
               ),
               if (isAdmin) const Divider(height: 1),
               ListTile(
+                key: const ValueKey('tour.settings.language'),
                 leading: const Icon(Icons.language_rounded),
                 title: const Text("Language Selection"),
                 subtitle: const Text("Select preferred communication language"),
@@ -6722,6 +7081,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
               ),
               const Divider(height: 1),
               ListTile(
+                key: const ValueKey('tour.settings.currency'),
                 leading: const Icon(Icons.currency_exchange_rounded),
                 title: const Text("Currency Selection"),
                 subtitle: Text("Current: ${_currencyFormat.currencySymbol}"),
@@ -6795,6 +7155,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
               const Divider(height: 1),
               Consumer<ThemeService>(
                 builder: (context, theme, _) => ListTile(
+                  key: const ValueKey('tour.settings.theme'),
                   leading: const Icon(Icons.palette_outlined),
                   title: const Text("Theme Mode"),
                   subtitle: Text(theme.themeMode == ThemeMode.dark
@@ -6816,6 +7177,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
               ),
               if (isAdmin)
                 ListTile(
+                  key: const ValueKey('tour.settings.deleteShop'),
                   leading: const Icon(Icons.delete_forever_rounded,
                       color: AppColors.danger),
                   title: const Text("Delete Shop",
@@ -6825,6 +7187,13 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                   trailing: const Icon(Icons.chevron_right_rounded,
                       color: AppColors.danger),
                   onTap: () async {
+                    if (LearningModeService.instance.isActive) {
+                      await LearningModeService.instance.explain(
+                        context,
+                        'tour.settings.deleteShop',
+                      );
+                      return;
+                    }
                     final shopAuth =
                         Provider.of<AuthService>(context, listen: false);
                     var googleVerified = false;
@@ -6971,6 +7340,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                 ),
               const Divider(height: 1),
               ListTile(
+                key: const ValueKey('tour.settings.deleteAccount'),
                 leading: const Icon(Icons.person_remove_rounded,
                     color: AppColors.danger),
                 title: const Text("Delete Account",
@@ -6981,6 +7351,13 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                 trailing: const Icon(Icons.chevron_right_rounded,
                     color: AppColors.danger),
                 onTap: () async {
+                  if (LearningModeService.instance.isActive) {
+                    await LearningModeService.instance.explain(
+                      context,
+                      'tour.settings.deleteAccount',
+                    );
+                    return;
+                  }
                   final auth = Provider.of<AuthService>(context, listen: false);
                   Map<String, dynamic> methods;
                   try {
@@ -7197,11 +7574,13 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
       },
       destinations: [
         ...primaryItems.map((it) => NavigationDestination(
+              key: ValueKey('tour.nav.${it.uid}'),
               icon: Icon(it.icon),
               label: it.label,
             )),
         if (hasMore)
           NavigationDestination(
+            key: const ValueKey('tour.more'),
             icon: Icon(isMoreActive
                 ? Icons.more_horiz_rounded
                 : Icons.more_horiz_outlined),
@@ -7212,6 +7591,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
   }
 
   void _showMoreBottomSheet(BuildContext ctx, List<SidebarItem> items) {
+    _tutorialEvent('more:open');
     final allItems = _getSidebarItems(
       Provider.of<AuthService>(ctx, listen: false).user!,
     );
@@ -7289,6 +7669,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                         final item = entries[index].key;
                         final itemIndex = entries[index].value;
                         return ListTile(
+                          key: ValueKey('tour.more.${item.uid}'),
                           leading: Icon(item.icon, color: AppColors.secondary),
                           title: Text(item.label,
                               style: const TextStyle(
@@ -7493,6 +7874,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
     int currentStep =
         0; // 0: Basic Info & Branch, 1: Pricing & Stock, 2: Batch & Review
 
+    _tutorialEvent('product:dialog');
     showDialog(
       context: context,
       builder: (c) => StatefulBuilder(
@@ -7595,6 +7977,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
               if (c.mounted) {
                 LoadingOverlay.hide(context);
                 _showSnackBar('Product Saved Successfully!');
+                _tutorialEvent('product:saved');
                 Navigator.pop(c);
               }
             } catch (e) {
@@ -7753,6 +8136,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                       ),
                       const SizedBox(height: 16),
                       TextField(
+                          key: const ValueKey('tour.product.name'),
                         controller: nameC,
                         enabled: !isBatchEdit,
                         autofocus: true,
@@ -7766,6 +8150,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                       ),
                       const SizedBox(height: 16),
                       TextField(
+                          key: const ValueKey('tour.product.barcode'),
                         controller: barC,
                         onChanged: (_) => setS(() {}),
                         decoration: InputDecoration(
@@ -7786,6 +8171,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                       // Expiry lives in the product-information step. It stays
                       // optional; batch labels are generated automatically.
                       InkWell(
+                            key: const ValueKey('tour.product.expiry'),
                         onTap: () async {
                           final firstDate = DateTime.now();
                           // A new expiry should start on today, never a year ahead.
@@ -7936,6 +8322,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                         children: [
                           Expanded(
                             child: TextField(
+                                key: const ValueKey('tour.product.buy'),
                               controller: buyC,
                               enabled: !lockBuyingPrice,
                               keyboardType:
@@ -7957,6 +8344,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                           const SizedBox(width: 12),
                           Expanded(
                             child: TextField(
+                              key: const ValueKey('tour.product.sell'),
                               controller: sellC,
                               enabled: !lockSellingPrice,
                               keyboardType:
@@ -8032,6 +8420,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                         children: [
                           Expanded(
                             child: TextField(
+                                key: const ValueKey('tour.product.qty'),
                               controller: qtyC,
                               keyboardType:
                                   const TextInputType.numberWithOptions(
@@ -8048,6 +8437,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                           const SizedBox(width: 12),
                           Expanded(
                             child: TextField(
+                                key: const ValueKey('tour.product.threshold'),
                               controller: thresholdC,
                               keyboardType: TextInputType.number,
                               onChanged: (_) => setS(() {}),
@@ -8218,6 +8608,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                   ],
                   if (currentStep < 2)
                     ElevatedButton.icon(
+                      key: const ValueKey('tour.product.next'),
                       style: ElevatedButton.styleFrom(
                         backgroundColor: AppColors.primary,
                         foregroundColor: Colors.white,
@@ -8237,6 +8628,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                             return;
                           }
                           setS(() => currentStep = 1);
+                          _tutorialEvent('product:step1');
                         } else if (currentStep == 1) {
                           if (buyC.text.trim().isEmpty ||
                               qtyC.text.trim().isEmpty) {
@@ -8248,6 +8640,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                             return;
                           }
                           setS(() => currentStep = 2);
+                          _tutorialEvent('product:step2');
                         }
                       },
                       icon: const Icon(Icons.arrow_forward_rounded, size: 16),
@@ -8256,6 +8649,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                     )
                   else
                     ElevatedButton.icon(
+                      key: const ValueKey('tour.product.save'),
                       style: ElevatedButton.styleFrom(
                         backgroundColor: AppColors.primary,
                         foregroundColor: Colors.white,
@@ -8880,6 +9274,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
       children: [
         const SizedBox(height: 16),
         Expanded(
+          key: const ValueKey('tour.debt.list'),
           child: StreamBuilder<List<Map<String, dynamic>>>(
             stream: _cachedWatch(
               'debt_sales_$_selectedBranchId',
@@ -10954,6 +11349,7 @@ class _InventoryTabViewState extends State<_InventoryTabView> {
                 if (_isSelectMode) _buildSelectionBar(allDocs, isMobile),
                 _buildSearchHeader(isMobile, filtersList),
                 Expanded(
+                  key: const ValueKey('tour.inventory.list'),
                   child: CustomScrollView(
                     slivers: [
                       if (items.isEmpty)
@@ -11006,12 +11402,14 @@ class _InventoryTabViewState extends State<_InventoryTabView> {
         children: [
           if (widget.user.hasPermission(AppUser.pAddInventory))
             _buildHeaderButton(
+                key: const ValueKey('tour.inventory.newProduct'),
                 onPressed: widget.onAddItemNew,
                 icon: Icons.add_rounded,
                 label: "Product"),
           const SizedBox(width: 8),
           if (widget.user.hasPermission(AppUser.pRestockInventory))
             _buildHeaderButton(
+                key: const ValueKey('tour.inventory.restock'),
                 onPressed: widget.onRestockSearch,
                 icon: Icons.add_to_photos_rounded,
                 label: "Restock",
@@ -11026,6 +11424,7 @@ class _InventoryTabViewState extends State<_InventoryTabView> {
           const SizedBox(width: 8),
           if (widget.user.hasPermission(AppUser.pTransferStock))
             _buildHeaderButton(
+                key: const ValueKey('tour.inventory.transfer'),
                 onPressed: widget.onTransfer,
                 icon: Icons.swap_horiz_rounded,
                 label: "Transfer",
@@ -11042,6 +11441,7 @@ class _InventoryTabViewState extends State<_InventoryTabView> {
         children: [
           Expanded(
             child: TextField(
+              key: const ValueKey('tour.inventory.search'),
               controller: _searchC,
               onChanged: (v) => setState(() => _searchQuery = v.toLowerCase()),
               onSubmitted: (v) {
@@ -11120,6 +11520,7 @@ class _InventoryTabViewState extends State<_InventoryTabView> {
   }
 
   Widget _buildHeaderButton({
+    Key? key,
     required VoidCallback onPressed,
     required IconData icon,
     required String label,
@@ -11138,6 +11539,7 @@ class _InventoryTabViewState extends State<_InventoryTabView> {
 
     if (isOutlined) {
       return OutlinedButton.icon(
+          key: key,
           onPressed: onPressed,
           icon: Icon(icon, size: 20),
           label: Text(label,
@@ -11146,6 +11548,7 @@ class _InventoryTabViewState extends State<_InventoryTabView> {
           style: style);
     }
     return ElevatedButton.icon(
+        key: key,
         onPressed: onPressed,
         icon: Icon(icon, size: 20),
         label: Text(label,

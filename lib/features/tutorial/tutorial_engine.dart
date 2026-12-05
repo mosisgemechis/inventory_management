@@ -1,0 +1,886 @@
+import 'dart:async';
+import 'dart:math' as math;
+
+import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
+import 'package:flutter/services.dart';
+
+import '../../core/constants/colors.dart';
+
+/// Lightweight event bus so dialogs, menus, and buttons anywhere in the widget
+/// tree can notify the active [TutorialController] without threading callbacks.
+class TutorialBridge {
+  TutorialBridge._();
+
+  static final Set<ValueChanged<String>> _listeners = {};
+
+  static void addListener(ValueChanged<String> listener) =>
+      _listeners.add(listener);
+
+  static void removeListener(ValueChanged<String> listener) =>
+      _listeners.remove(listener);
+
+  static void emit(String event) {
+    for (final listener in List<ValueChanged<String>>.from(_listeners)) {
+      listener(event);
+    }
+  }
+}
+
+/// How a tutorial step finishes.
+enum TutorialAdvance {
+  /// Advances by itself when the application reports [TutorialStep.event].
+  onEvent,
+
+  /// Advances only when the user presses Continue.
+  onContinue,
+}
+
+/// One step of an interactive walkthrough.
+///
+/// A step points at a real control through [targetKey], locks unrelated UI
+/// behind the dimmed backdrop while keeping [targetKey] (and [allowedKeys])
+/// interactive, and advances either on [event] or explicit Continue.
+class TutorialStep {
+  const TutorialStep({
+    required this.id,
+    required this.title,
+    required this.body,
+    this.targetKey,
+    this.allowedKeys = const [],
+    this.hint,
+    this.event,
+    this.openTab,
+    this.advance = TutorialAdvance.onEvent,
+    this.allowMissingTarget = false,
+    this.lockInteraction = true,
+    this.center = false,
+  });
+
+  final String id;
+  final String title;
+  final String body;
+
+  /// `ValueKey` string of the real control this step teaches.
+  final String? targetKey;
+
+  /// Additional `ValueKey` strings that remain clickable alongside [targetKey].
+  final List<String> allowedKeys;
+
+  final String? hint;
+
+  /// Application event that completes the step, e.g. `tab:inventory`.
+  final String? event;
+
+  /// Tab the step belongs to. The dashboard switches to it when the step opens.
+  final String? openTab;
+
+  final TutorialAdvance advance;
+
+  /// When true and the control is absent (e.g. an optional cart bar when the
+  /// cart is empty), shows the explanation card centered instead of an error.
+  final bool allowMissingTarget;
+
+  /// Blocks pointer hits outside the spotlighted target(s) and tutorial card.
+  final bool lockInteraction;
+
+  /// Show the card centred without highlighting a single control.
+  final bool center;
+}
+
+/// Holds the flow position and turns application events into progress.
+class TutorialController extends ChangeNotifier {
+  TutorialController({
+    required this.steps,
+    required this.onStepChanged,
+    required this.onFinished,
+    this.onPaused,
+    this.moduleId = 'main_tour',
+    int startIndex = 0,
+  }) : _index = steps.isEmpty ? 0 : startIndex.clamp(0, steps.length - 1);
+
+  final List<TutorialStep> steps;
+  final ValueChanged<int> onStepChanged;
+  final VoidCallback onFinished;
+  final VoidCallback? onPaused;
+  final String moduleId;
+
+  int _index;
+  bool _active = true;
+
+  TutorialStep get step => steps[_index];
+  int get index => _index;
+  int get total => steps.length;
+  bool get isActive => _active;
+  bool get isLast => _index >= steps.length - 1;
+  bool get canGoBack => _index > 0;
+  bool get isWaiting => step.advance == TutorialAdvance.onEvent;
+
+  void next() {
+    if (!_active) return;
+    if (isLast) {
+      finish();
+      return;
+    }
+    _index++;
+    _changed();
+  }
+
+  void back() {
+    if (!_active || _index == 0) return;
+    _index--;
+    _changed();
+  }
+
+  /// Skips one step. Skipping the last step finishes the tour.
+  void skipStep() {
+    if (!_active) return;
+    if (isLast) {
+      finish();
+      return;
+    }
+    _index++;
+    _changed();
+  }
+
+  /// The user pressed Continue on a step that cannot detect its action.
+  void continueStep() {
+    if (!_active) return;
+    next();
+  }
+
+  /// Only the application can complete a waiting step, and only with the
+  /// event the step declared.
+  void handleEvent(String event) {
+    if (!_active) return;
+    if (event == step.event) next();
+  }
+
+  void finish() {
+    if (!_active) return;
+    _active = false;
+    notifyListeners();
+    onFinished();
+  }
+
+  /// Pauses the tour without marking it completed so the user can resume later.
+  void pause() {
+    if (!_active) return;
+    _active = false;
+    notifyListeners();
+    (onPaused ?? onFinished)();
+  }
+
+  void _changed() {
+    notifyListeners();
+    onStepChanged(_index);
+  }
+}
+
+/// Spotlight + interaction-locked backdrop + smart contextual tooltip layered
+/// over the running application.
+class TutorialOverlay extends StatefulWidget {
+  const TutorialOverlay({super.key, required this.controller});
+
+  final TutorialController controller;
+
+  @override
+  State<TutorialOverlay> createState() => _TutorialOverlayState();
+}
+
+class _TutorialOverlayState extends State<TutorialOverlay>
+    with SingleTickerProviderStateMixin, WidgetsBindingObserver {
+  final GlobalKey _overlayKey = GlobalKey();
+  Rect? _rect;
+  List<Rect> _allowedRects = const [];
+  String? _missingKey;
+  Timer? _timer;
+  bool _scrolledIntoView = false;
+  bool _isScrollingToTarget = false;
+  int _missingFrames = 0;
+  late final AnimationController _pulseController;
+
+  TutorialController get _controller => widget.controller;
+  TutorialStep get _step => _controller.step;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _pulseController = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 1400),
+    )..repeat(reverse: true);
+    _controller.addListener(_onChanged);
+    TutorialBridge.addListener(_onBridgeEvent);
+    _timer = Timer.periodic(const Duration(milliseconds: 250), (_) {
+      if (!_isScrollingToTarget) _measure();
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) => _measure());
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _timer?.cancel();
+    _pulseController.dispose();
+    TutorialBridge.removeListener(_onBridgeEvent);
+    _controller.removeListener(_onChanged);
+    super.dispose();
+  }
+
+  @override
+  void didChangeMetrics() {
+    WidgetsBinding.instance.addPostFrameCallback((_) => _measure());
+  }
+
+  void _onBridgeEvent(String event) {
+    _controller.handleEvent(event);
+  }
+
+  void _onChanged() {
+    _scrolledIntoView = false;
+    _isScrollingToTarget = false;
+    _missingFrames = 0;
+    if (mounted) {
+      setState(() {
+        _missingKey = null;
+        if (_step.targetKey == null || _step.center) {
+          _rect = null;
+          _allowedRects = const [];
+        }
+      });
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) => _measure());
+  }
+
+  bool _isRenderObjectVisible(RenderObject? ro) {
+    RenderObject? current = ro;
+    while (current != null) {
+      if (current is RenderOffstage && current.offstage) return false;
+      current = current.parent;
+    }
+    return true;
+  }
+
+  /// Finds the live, visible element for [key] in the widget tree, ignoring
+  /// offstage or zero-size elements (e.g. inactive IndexedStack tabs).
+  Element? _elementFor(String key) {
+    Element? found;
+    void visit(Element element) {
+      if (found != null) return;
+      if (element.widget.key == ValueKey(key)) {
+        final ro = element.renderObject;
+        if (ro is RenderBox &&
+            ro.attached &&
+            ro.hasSize &&
+            !ro.size.isEmpty &&
+            _isRenderObjectVisible(ro)) {
+          found = element;
+          return;
+        }
+      }
+      element.visitChildren(visit);
+    }
+
+    final root = WidgetsBinding.instance.rootElement;
+    if (root != null) visit(root);
+    return found;
+  }
+
+  Rect? _rectInOverlay(RenderBox targetBox) {
+    if (!targetBox.attached || !targetBox.hasSize || targetBox.size.isEmpty) {
+      return null;
+    }
+    final overlayRo = _overlayKey.currentContext?.findRenderObject();
+    if (overlayRo is RenderBox && overlayRo.attached && overlayRo.hasSize) {
+      final topLeft =
+          overlayRo.globalToLocal(targetBox.localToGlobal(Offset.zero));
+      final bottomRight = overlayRo.globalToLocal(
+        targetBox.localToGlobal(targetBox.size.bottomRight(Offset.zero)),
+      );
+      return Rect.fromPoints(topLeft, bottomRight);
+    }
+    return targetBox.localToGlobal(Offset.zero) & targetBox.size;
+  }
+
+  Rect? _rectForKey(String key) {
+    final element = _elementFor(key);
+    final renderObject = element?.renderObject;
+    if (element == null || renderObject is! RenderBox) return null;
+    return _rectInOverlay(renderObject);
+  }
+
+  Size _overlaySize() {
+    final overlayRo = _overlayKey.currentContext?.findRenderObject();
+    if (overlayRo is RenderBox && overlayRo.attached && overlayRo.hasSize) {
+      return overlayRo.size;
+    }
+    return MediaQuery.sizeOf(context);
+  }
+
+  void _measure() {
+    if (!mounted || _isScrollingToTarget) return;
+    final key = _step.targetKey;
+    if (key == null || _step.center) {
+      if (_rect != null || _missingKey != null || _allowedRects.isNotEmpty) {
+        setState(() {
+          _rect = null;
+          _allowedRects = const [];
+          _missingKey = null;
+        });
+      }
+      return;
+    }
+
+    final element = _elementFor(key);
+    final renderObject = element?.renderObject;
+    final size = _overlaySize();
+
+    if (element == null || renderObject is! RenderBox) {
+      _missingFrames++;
+      // Allow 2 layout frames before declaring missing so page/dialog transitions
+      // never flash "Not on this screen".
+      if (_missingFrames < 2) return;
+
+      if (_step.allowMissingTarget) {
+        if (_rect != null || _missingKey != null) {
+          setState(() {
+            _rect = null;
+            _allowedRects = const [];
+            _missingKey = null;
+          });
+        }
+        return;
+      }
+
+      if (_missingKey != key || _rect != null) {
+        setState(() {
+          _rect = null;
+          _allowedRects = const [];
+          _missingKey = key;
+        });
+      }
+      return;
+    }
+
+    _missingFrames = 0;
+    final rect = _rectInOverlay(renderObject);
+    if (rect == null) return;
+
+    final visible = rect.top >= 20 &&
+        rect.bottom <= size.height - 20 &&
+        rect.left >= 0 &&
+        rect.right <= size.width;
+
+    if (!visible && !_scrolledIntoView) {
+      _scrolledIntoView = true;
+      _isScrollingToTarget = true;
+      unawaited(
+        Scrollable.ensureVisible(
+          element,
+          alignment: 0.35,
+          duration: const Duration(milliseconds: 220),
+        ).catchError((Object _) {}).whenComplete(() {
+          _isScrollingToTarget = false;
+          if (mounted) {
+            WidgetsBinding.instance.addPostFrameCallback((_) => _measure());
+          }
+        }),
+      );
+      return;
+    }
+
+    final extraRects = <Rect>[];
+    for (final k in _step.allowedKeys) {
+      final r = _rectForKey(k);
+      if (r != null) extraRects.add(r);
+    }
+
+    if (!_rectClose(_rect, rect) ||
+        _missingKey != null ||
+        !_rectsEqual(_allowedRects, extraRects)) {
+      setState(() {
+        _rect = rect;
+        _allowedRects = extraRects;
+        _missingKey = null;
+      });
+    }
+  }
+
+  bool _rectClose(Rect? a, Rect? b) {
+    if (a == null || b == null) return a == b;
+    return (a.left - b.left).abs() < 0.5 &&
+        (a.top - b.top).abs() < 0.5 &&
+        (a.right - b.right).abs() < 0.5 &&
+        (a.bottom - b.bottom).abs() < 0.5;
+  }
+
+  bool _rectsEqual(List<Rect> a, List<Rect> b) {
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (!_rectClose(a[i], b[i])) return false;
+    }
+    return true;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final isDark = theme.brightness == Brightness.dark;
+    final reduceMotion = MediaQuery.maybeDisableAnimationsOf(context) ?? false;
+    final screen = MediaQuery.sizeOf(context);
+    final targetRect = _step.center ? null : _rect;
+    final missing =
+        _step.targetKey != null && !_step.allowMissingTarget && _missingKey != null;
+    final cardWidth = math.min(350.0, screen.width - 24);
+
+    final card = _buildCard(context, isDark, missing, cardWidth);
+    final dimAlpha = isDark ? 0.84 : 0.72;
+
+    Widget buildBackdrop(Rect? animatedRect) {
+      final holeRects = <Rect>[
+        if (animatedRect != null) animatedRect.inflate(8),
+        for (final r in _allowedRects) r.inflate(6),
+      ];
+      final painter = AnimatedBuilder(
+        animation: _pulseController,
+        builder: (_, __) => CustomPaint(
+          painter: _SpotlightPainter(
+            rect: animatedRect,
+            extraRects: _allowedRects,
+            dim: Colors.black.withValues(alpha: dimAlpha),
+            accent: AppColors.secondary,
+            pulse: reduceMotion ? 0.0 : _pulseController.value,
+          ),
+        ),
+      );
+      return _step.lockInteraction
+          ? _SpotlightBarrier(holeRects: holeRects, child: painter)
+          : IgnorePointer(child: painter);
+    }
+
+    final List<Widget> children = [
+      Positioned.fill(
+        child: targetRect == null
+            ? buildBackdrop(null)
+            : TweenAnimationBuilder<Rect?>(
+                tween: RectTween(begin: targetRect, end: targetRect),
+                duration: reduceMotion
+                    ? Duration.zero
+                    : const Duration(milliseconds: 200),
+                curve: Curves.easeOutCubic,
+                builder: (_, animatedRect, __) => buildBackdrop(animatedRect),
+              ),
+      ),
+    ];
+
+    if (targetRect == null) {
+      children.add(
+        Positioned.fill(
+          child: Center(
+            child: Padding(
+              padding: const EdgeInsets.all(16),
+              child: SizedBox(width: cardWidth, child: card),
+            ),
+          ),
+        ),
+      );
+    } else {
+      children.add(
+        Positioned.fill(
+          child: CustomSingleChildLayout(
+            delegate: _SmartTooltipLayoutDelegate(
+              target: targetRect,
+              allowedRects: _allowedRects,
+            ),
+            child: SizedBox(width: cardWidth, child: card),
+          ),
+        ),
+      );
+    }
+
+    return Material(
+      type: MaterialType.transparency,
+      child: Stack(key: _overlayKey, children: children),
+    );
+  }
+
+  Widget _buildCard(
+    BuildContext context,
+    bool isDark,
+    bool missing,
+    double width,
+  ) {
+    final titleColor = isDark ? AppColors.textPrimary : const Color(0xFF0F172A);
+    final bodyColor = isDark ? const Color(0xFFB6C2D2) : const Color(0xFF475569);
+    final cardColor = isDark ? const Color(0xFF1B2434) : Colors.white;
+    final borderColor = isDark ? const Color(0xFF2C3A4F) : const Color(0xFFE2E8F0);
+    final step = _step;
+
+    return CallbackShortcuts(
+      bindings: <ShortcutActivator, VoidCallback>{
+        const SingleActivator(LogicalKeyboardKey.escape): _controller.pause,
+        if (!_controller.isWaiting)
+          const SingleActivator(LogicalKeyboardKey.enter): _controller.next,
+      },
+      child: Focus(
+        autofocus: true,
+        child: Material(
+          color: Colors.transparent,
+          child: Container(
+            width: width,
+            constraints:
+                BoxConstraints(maxHeight: MediaQuery.sizeOf(context).height * 0.68),
+            decoration: BoxDecoration(
+              color: cardColor,
+              borderRadius: BorderRadius.circular(20),
+              border: Border.all(color: borderColor),
+              boxShadow: [
+                BoxShadow(
+                  color: Colors.black.withValues(alpha: isDark ? 0.65 : 0.28),
+                  blurRadius: 30,
+                  offset: const Offset(0, 14),
+                ),
+              ],
+            ),
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.fromLTRB(18, 14, 18, 16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Row(
+                    children: [
+                      Text(
+                        'Step ${_controller.index + 1} of ${_controller.total}',
+                        style: const TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w700,
+                          color: AppColors.secondary,
+                          letterSpacing: 0.2,
+                        ),
+                      ),
+                      const Spacer(),
+                      TextButton(
+                        onPressed: _controller.finish,
+                        style: TextButton.styleFrom(
+                          minimumSize: const Size(40, 32),
+                          padding: const EdgeInsets.symmetric(horizontal: 8),
+                          foregroundColor: bodyColor,
+                        ),
+                        child: const Text(
+                          'Skip tour',
+                          style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600),
+                        ),
+                      ),
+                      IconButton(
+                        onPressed: _controller.pause,
+                        tooltip: 'Pause & exit',
+                        icon: Icon(Icons.close_rounded, size: 18, color: bodyColor),
+                        visualDensity: VisualDensity.compact,
+                        padding: EdgeInsets.zero,
+                        constraints:
+                            const BoxConstraints(minWidth: 32, minHeight: 32),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    missing ? 'Not on this screen' : step.title,
+                    style: TextStyle(
+                      fontSize: 17.5,
+                      height: 1.25,
+                      fontWeight: FontWeight.w800,
+                      color: titleColor,
+                      letterSpacing: -0.2,
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  Text(
+                    missing
+                        ? 'The control this step needs is not visible right now. Open the page or dialog it belongs to, then retry.'
+                        : step.body,
+                    style: TextStyle(fontSize: 13.5, height: 1.42, color: bodyColor),
+                  ),
+                  if (!missing && step.hint != null) ...[
+                    const SizedBox(height: 10),
+                    Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Icon(Icons.touch_app_outlined,
+                            size: 16,
+                            color: AppColors.secondary.withValues(alpha: 0.9)),
+                        const SizedBox(width: 6),
+                        Expanded(
+                          child: Text(
+                            step.hint!,
+                            style: const TextStyle(
+                              fontSize: 12.5,
+                              height: 1.35,
+                              fontWeight: FontWeight.w500,
+                              color: AppColors.secondary,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                  const SizedBox(height: 14),
+                  Row(
+                    children: [
+                      if (_controller.canGoBack)
+                        TextButton(
+                          onPressed: _controller.back,
+                          style: TextButton.styleFrom(
+                            foregroundColor: bodyColor,
+                            minimumSize: const Size(56, 40),
+                          ),
+                          child: const Text('Back'),
+                        ),
+                      const Spacer(),
+                      if (missing)
+                        FilledButton(
+                          onPressed: _measure,
+                          child: const Text('Retry'),
+                        )
+                      else if (_controller.isWaiting)
+                        Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            SizedBox(
+                              width: 14,
+                              height: 14,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2,
+                                color: AppColors.secondary.withValues(alpha: 0.8),
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            const Text(
+                              'Waiting for you…',
+                              style: TextStyle(
+                                  fontSize: 12.5, fontWeight: FontWeight.w600),
+                            ),
+                          ],
+                        )
+                      else
+                        FilledButton(
+                          onPressed: _controller.next,
+                          style: FilledButton.styleFrom(
+                            backgroundColor: AppColors.secondary,
+                            minimumSize: const Size(96, 42),
+                          ),
+                          child: Text(_controller.isLast ? 'Finish' : 'Continue'),
+                        ),
+                      if (missing) ...[
+                        const SizedBox(width: 8),
+                        TextButton(
+                          onPressed: _controller.skipStep,
+                          child: const Text('Skip step'),
+                        ),
+                      ],
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Absorbs pointer events everywhere outside [holeRects], locking unrelated
+/// application controls while letting touches pass straight through to the
+/// highlighted target(s).
+class _SpotlightBarrier extends SingleChildRenderObjectWidget {
+  const _SpotlightBarrier({
+    required this.holeRects,
+    required super.child,
+  });
+
+  final List<Rect> holeRects;
+
+  @override
+  RenderObject createRenderObject(BuildContext context) =>
+      _RenderSpotlightBarrier(holeRects);
+
+  @override
+  void updateRenderObject(
+    BuildContext context,
+    covariant _RenderSpotlightBarrier renderObject,
+  ) {
+    renderObject.holeRects = holeRects;
+  }
+}
+
+class _RenderSpotlightBarrier extends RenderProxyBox {
+  _RenderSpotlightBarrier(this.holeRects);
+
+  List<Rect> holeRects;
+
+  @override
+  bool hitTest(BoxHitTestResult result, {required Offset position}) {
+    for (final hole in holeRects) {
+      if (hole.contains(position)) {
+        return false; // Let the pointer reach the highlighted control.
+      }
+    }
+    if (size.contains(position)) {
+      result.add(BoxHitTestEntry(this, position));
+      return true; // Block clicks outside the spotlight.
+    }
+    return false;
+  }
+}
+
+/// Dims everything except the active control(s) and outlines the spotlight.
+class _SpotlightPainter extends CustomPainter {
+  _SpotlightPainter({
+    required this.rect,
+    required this.extraRects,
+    required this.dim,
+    required this.accent,
+    required this.pulse,
+  });
+
+  final Rect? rect;
+  final List<Rect> extraRects;
+  final Color dim;
+  final Color accent;
+  final double pulse;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final full = Path()..addRect(Offset.zero & size);
+    final target = rect;
+    if (target == null) {
+      canvas.drawPath(full, Paint()..color = dim);
+      return;
+    }
+    final hole = RRect.fromRectAndRadius(
+      target.inflate(8 + (pulse * 2.5)),
+      const Radius.circular(14),
+    );
+    var cutout = Path()..addRRect(hole);
+    for (final extra in extraRects) {
+      cutout = Path.combine(
+        PathOperation.union,
+        cutout,
+        Path()
+          ..addRRect(
+            RRect.fromRectAndRadius(extra.inflate(6), const Radius.circular(10)),
+          ),
+      );
+    }
+    final path = Path.combine(PathOperation.difference, full, cutout);
+    canvas.drawPath(path, Paint()..color = dim);
+    canvas.drawRRect(
+      hole,
+      Paint()
+        ..color = accent.withValues(alpha: 0.85 + (pulse * 0.15))
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 2.8 + (pulse * 0.8),
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant _SpotlightPainter oldDelegate) =>
+      oldDelegate.rect != rect ||
+      oldDelegate.dim != dim ||
+      oldDelegate.pulse != pulse ||
+      oldDelegate.extraRects.length != extraRects.length;
+}
+
+/// Places the tutorial card using its actual measured [childSize] so it never
+/// overlaps the spotlighted target or clips outside the viewport.
+class _SmartTooltipLayoutDelegate extends SingleChildLayoutDelegate {
+  _SmartTooltipLayoutDelegate({
+    required this.target,
+    required this.allowedRects,
+  });
+
+  final Rect target;
+  final List<Rect> allowedRects;
+
+  @override
+  BoxConstraints getConstraintsForChild(BoxConstraints constraints) {
+    return BoxConstraints(
+      maxWidth: math.min(350.0, math.max(0.0, constraints.maxWidth - 24)),
+      maxHeight: math.max(0.0, constraints.maxHeight * 0.68),
+    );
+  }
+
+  @override
+  Offset getPositionForChild(Size size, Size childSize) {
+    const margin = 12.0;
+    const gap = 14.0;
+    final maxX = math.max(margin, size.width - childSize.width - margin);
+    final maxY = math.max(margin, size.height - childSize.height - margin);
+
+    final avoid = <Rect>[
+      target.inflate(10),
+      for (final r in allowedRects) r.inflate(8),
+    ];
+
+    final left = Offset(
+      (target.left - gap - childSize.width).clamp(margin, maxX).toDouble(),
+      target.top.clamp(margin, maxY).toDouble(),
+    );
+    final right = Offset(
+      (target.right + gap).clamp(margin, maxX).toDouble(),
+      target.top.clamp(margin, maxY).toDouble(),
+    );
+    final below = Offset(
+      (target.center.dx - childSize.width / 2).clamp(margin, maxX).toDouble(),
+      (target.bottom + gap).clamp(margin, maxY).toDouble(),
+    );
+    final above = Offset(
+      (target.center.dx - childSize.width / 2).clamp(margin, maxX).toDouble(),
+      (target.top - gap - childSize.height).clamp(margin, maxY).toDouble(),
+    );
+
+    final spaceLeft = target.left - margin;
+    final spaceRight = size.width - target.right - margin;
+
+    final List<Offset> candidates;
+    if (spaceRight < 140) {
+      candidates = [left, below, above, right];
+    } else if (spaceLeft < 140) {
+      candidates = [right, below, above, left];
+    } else {
+      candidates = [below, above, right, left];
+    }
+
+    double overlapArea(Offset pos) {
+      final cardRect = pos & childSize;
+      double total = 0;
+      for (final r in avoid) {
+        final inter = cardRect.intersect(r);
+        if (inter.width > 0 && inter.height > 0) {
+          total += inter.width * inter.height;
+        }
+      }
+      return total;
+    }
+
+    Offset best = candidates.first;
+    double bestOverlap = double.infinity;
+    for (final c in candidates) {
+      final area = overlapArea(c);
+      if (area == 0.0) return c;
+      if (area < bestOverlap) {
+        bestOverlap = area;
+        best = c;
+      }
+    }
+    return best;
+  }
+
+  @override
+  bool shouldRelayout(covariant _SmartTooltipLayoutDelegate oldDelegate) =>
+      oldDelegate.target != target ||
+      oldDelegate.allowedRects.length != allowedRects.length;
+}

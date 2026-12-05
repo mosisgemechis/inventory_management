@@ -153,83 +153,88 @@ class ERPSidebar extends StatelessWidget {
 
           // Sidebar Items
           Expanded(
-            child: ListView.builder(
+            child: SingleChildScrollView(
               padding: const EdgeInsets.symmetric(horizontal: 12),
-              itemCount: items.length,
-              itemBuilder: (context, index) {
-                final item = items[index];
-                final isSelected = selectedIndex == index;
-                final activeColor = AppColors.secondary;
-                final inactiveColor = const Color(
-                    0xFF9CA3AF); // Force light gray for dark sidebar
-                return Padding(
-                  padding: const EdgeInsets.only(bottom: 4),
-                  // Selected state is announced (not just coloured) and the
-                  // whole row gets a hover highlight, a visible focus state and
-                  // a tooltip naming the destination.
-                  child: Semantics(
-                    container: true,
-                    button: true,
-                    selected: isSelected,
-                    label: item.label,
-                    excludeSemantics: true,
-                    child: Tooltip(
-                      message: 'Open ${item.label}',
-                      waitDuration: kTooltipWait,
-                      child: InkWell(
-                        onTap: () => onItemSelected(index),
-                        borderRadius: BorderRadius.circular(10),
-                        hoverColor: Colors.white.withValues(alpha: 0.06),
-                        focusColor: AppColors.secondary.withValues(alpha: 0.30),
-                        child: AnimatedContainer(
-                          duration: AppMotion.resolve(context, AppMotion.base),
-                          constraints:
-                              const BoxConstraints(minHeight: kMinTouchTarget),
-                          padding: const EdgeInsets.symmetric(
-                              horizontal: 14, vertical: 11),
-                          decoration: BoxDecoration(
-                            color: isSelected
-                                ? AppColors.secondary.withOpacity(0.15)
-                                : Colors.transparent,
-                            borderRadius: BorderRadius.circular(10),
-                            border: isSelected
-                                ? Border.all(
-                                    color: AppColors.secondary.withOpacity(0.3),
-                                    width: 1)
-                                : null,
-                          ),
-                          child: Row(
-                            children: [
-                              Icon(
-                                item.icon,
-                                color: isSelected ? activeColor : inactiveColor,
-                                size: 20,
-                              ),
-                              const SizedBox(width: 12),
-                              Expanded(
-                                child: Text(
-                                  item.label,
-                                  maxLines: 2,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(
-                                    color: isSelected
-                                        ? activeColor
-                                        : inactiveColor,
-                                    fontWeight: isSelected
-                                        ? FontWeight.bold
-                                        : FontWeight.w500,
-                                    fontSize: 14,
+              child: Column(
+                children: List.generate(items.length, (index) {
+                  final item = items[index];
+                  final isSelected = selectedIndex == index;
+                  final activeColor = AppColors.secondary;
+                  final inactiveColor = const Color(
+                      0xFF9CA3AF); // Force light gray for dark sidebar
+                  return Padding(
+                    padding: const EdgeInsets.only(bottom: 4),
+                    // Selected state is announced (not just coloured) and the
+                    // whole row gets a hover highlight, a visible focus state and
+                    // a tooltip naming the destination.
+                    child: Semantics(
+                      container: true,
+                      button: true,
+                      selected: isSelected,
+                      label: item.label,
+                      excludeSemantics: true,
+                      child: Tooltip(
+                        message: 'Open ${item.label}',
+                        waitDuration: kTooltipWait,
+                        child: InkWell(
+                          key: ValueKey('tour.nav.${item.uid}'),
+                          onTap: () => onItemSelected(index),
+                          borderRadius: BorderRadius.circular(10),
+                          hoverColor: Colors.white.withValues(alpha: 0.06),
+                          focusColor:
+                              AppColors.secondary.withValues(alpha: 0.30),
+                          child: AnimatedContainer(
+                            duration: AppMotion.resolve(context, AppMotion.base),
+                            constraints:
+                                const BoxConstraints(minHeight: kMinTouchTarget),
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 14, vertical: 11),
+                            decoration: BoxDecoration(
+                              color: isSelected
+                                  ? AppColors.secondary.withOpacity(0.15)
+                                  : Colors.transparent,
+                              borderRadius: BorderRadius.circular(10),
+                              border: isSelected
+                                  ? Border.all(
+                                      color:
+                                          AppColors.secondary.withOpacity(0.3),
+                                      width: 1)
+                                  : null,
+                            ),
+                            child: Row(
+                              children: [
+                                Icon(
+                                  item.icon,
+                                  color:
+                                      isSelected ? activeColor : inactiveColor,
+                                  size: 20,
+                                ),
+                                const SizedBox(width: 12),
+                                Expanded(
+                                  child: Text(
+                                    item.label,
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      color: isSelected
+                                          ? activeColor
+                                          : inactiveColor,
+                                      fontWeight: isSelected
+                                          ? FontWeight.bold
+                                          : FontWeight.w500,
+                                      fontSize: 14,
+                                    ),
                                   ),
                                 ),
-                              ),
-                            ],
+                              ],
+                            ),
                           ),
                         ),
                       ),
                     ),
-                  ),
-                );
-              },
+                  );
+                }),
+              ),
             ),
           ),
 
