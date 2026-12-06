@@ -7,14 +7,29 @@ import '../services/database_service.dart';
 /// Centralized, dynamic API base URL resolver.
 ///
 /// Resolution order (first match wins):
-///   1. `API_BASE_URL` in `.env` file
-///   2. `api_base_url` key in app_settings DB  (LAN IPs are skipped on Desktop)
-///   3. Platform-aware discovery:
+///   1. `--dart-define=API_BASE_URL=...` (build-time override, CI/staging)
+///   2. `API_BASE_URL` in `.env` file (developer machine)
+///   3. Release builds → [productionBaseUrl] (the hosted GM Inventory cloud)
+///   4. `api_base_url` key in app_settings DB, only if it is reachable
+///   5. Platform-aware discovery (debug/profile only):
 ///      • Desktop (Windows/macOS/Linux) → http://localhost:8000
 ///      • Android Emulator              → http://10.0.2.2:8000   (probed first)
 ///      • Physical Android device       → subnet-probe for host running :8000
 abstract final class AppConfig {
   static const int _port = 8000;
+
+  /// The single place that names the hosted backend. Release builds of the
+  /// Android and Windows clients both resolve to this URL, so every install
+  /// talks to the same GM Inventory cloud.
+  ///
+  /// Pass `--dart-define=API_BASE_URL=...` to point a build somewhere else
+  /// (staging host, LAN server) without editing this file.
+  static const String productionBaseUrl = String.fromEnvironment(
+    'API_BASE_URL',
+    defaultValue: 'http://162.35.15.224',
+  );
+
+  static const String _buildTimeUrl = String.fromEnvironment('API_BASE_URL');
   static const String _emulatorHost = '10.0.2.2'; // Android emulator host alias
   static String? _cachedBaseUrl;
 
@@ -33,11 +48,26 @@ abstract final class AppConfig {
 
     debugPrint('[API CONFIG] Resolving backend...');
 
-    // 1. Explicit .env override
+    // 1. Build-time override (dart-define) wins everywhere.
+    if (_buildTimeUrl.trim().isNotEmpty) {
+      _cachedBaseUrl = _normalize(_buildTimeUrl.trim());
+      debugPrint('[API CONFIG] Backend resolved (dart-define) = $_cachedBaseUrl');
+      return _cachedBaseUrl!;
+    }
+
+    // 2. Explicit .env override (developer machine).
     final envUrl = dotenv.env['API_BASE_URL'];
     if (envUrl != null && envUrl.trim().isNotEmpty) {
       _cachedBaseUrl = _normalize(envUrl.trim());
       debugPrint('[API CONFIG] Backend resolved = $_cachedBaseUrl');
+      return _cachedBaseUrl!;
+    }
+
+    // 3. Shipped builds use the hosted backend. Debug builds keep the local
+    //    LAN discovery below so development is unchanged.
+    if (kReleaseMode) {
+      _cachedBaseUrl = _normalize(productionBaseUrl);
+      debugPrint('[API CONFIG] Backend resolved (production) = $_cachedBaseUrl');
       return _cachedBaseUrl!;
     }
 

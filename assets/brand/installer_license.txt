@@ -1,0 +1,16 @@
+GM Inventory (v1.1.0)
+Copyright (c) 2026 GM Software. All rights reserved.
+
+END USER LICENSE AGREEMENT
+
+By installing and using GM Inventory, you agree to the GM Inventory Terms of Service and Privacy Policy available at https://gminventoryhq.com.
+
+1. License Grant
+GM Software grants you a non-exclusive license to install and use the GM Inventory desktop application on Windows 10 and Windows 11 devices for your business operations.
+
+2. Data & Offline Storage
+Business records created in GM Inventory are stored locally on your device in an offline-first database and synchronized with your GM Inventory cloud workspace when connected to the internet. Uninstalling the application preserves your local business data folder by default.
+
+3. Support
+For support and licensing inquiries, visit https://gminventoryhq.com/contact.
+
