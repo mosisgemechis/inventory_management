@@ -12,8 +12,7 @@ import '../utils/user_messages.dart';
 import '../models/models.dart';
 import '../models/subscription_models.dart';
 import '../../features/subscription/subscription_screen.dart';
-import '../../features/tutorial/tutorial_engine.dart';
-import '../../features/tutorial/control_explanations.dart';
+import '../../features/guide/guide_controller.dart';
 import '../../main.dart';
 import 'account_security_dialog.dart';
 import 'change_password_dialog.dart';
@@ -60,7 +59,7 @@ class AccountDropdown extends StatelessWidget {
 
   void _showAccountPanel(BuildContext context, AppUser user) {
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      TutorialBridge.emit('account:opened');
+      GuideObserver.instance.reportEvent('account:opened');
     });
     showGeneralDialog(
       context: context,
@@ -291,11 +290,9 @@ class _AccountPanelContent extends StatelessWidget {
                 label: "Log Out",
                 color: Colors.redAccent,
                 onTap: () async {
-                  if (LearningModeService.instance.isActive) {
-                    await LearningModeService.instance.explain(
-                      context,
-                      'tour.account.logout',
-                    );
+                  if (GuideController.instance.learningModeActive) {
+                    GuideController.instance
+                        .explainAction('tour.account.logout');
                     return;
                   }
                   Navigator.pop(context);

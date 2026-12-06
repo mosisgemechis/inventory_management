@@ -53,10 +53,8 @@ import '../../core/models/subscription_models.dart';
 import '../../core/services/feature_gating_service.dart';
 import '../../core/widgets/upgrade_modal.dart';
 import '../subscription/subscription_screen.dart';
-import '../tutorial/tutorial_engine.dart';
-import '../tutorial/tutorial_flows.dart';
-import '../tutorial/control_explanations.dart';
-import '../tutorial/learning_guide.dart';
+import '../guide/guide_controller.dart';
+import '../guide/guide_assistant_overlay.dart';
 
 class AdminDashboardScreen extends StatefulWidget {
   const AdminDashboardScreen({super.key});
@@ -82,14 +80,11 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
   final InventoryRepository _repo = InventoryRepository();
   int _selectedIndex = 0;
 
-  /// Interactive first-run tutorial: steps point at real controls and only
-  /// advance on the real action. Completion is local, so it never syncs.
-  TutorialController? _tutorial;
-  OverlayEntry? _tutorialEntry;
+  /// GM Inventory Guide: one compact, adaptive assistant layered over the real
+  /// app. It has a single lifecycle and never locks or dims the application.
   OverlayEntry? _guideEntry;
-  bool _onboardingChecked = false;
-  int _tutorialStartIndex = 0;
-  String? _lastTutorialTab;
+  String? _lastGuideTab;
+  int _lastGuideRaise = 0;
   String _reportFilter = 'Daily';
   // Reports read a one-shot snapshot: a live query that never emits can then
   // never leave the tab spinning, and Refresh pulls a new snapshot.
@@ -154,9 +149,11 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
   @override
   void initState() {
     super.initState();
-    LearningModeService.instance.addListener(_syncGuideOverlay);
-    TutorialBridge.addListener(_onTutorialBridgeEvent);
-    WidgetsBinding.instance.addPostFrameCallback((_) => _syncGuideOverlay());
+    GuideController.instance.addListener(_syncGuideOverlay);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _syncGuideOverlay();
+      unawaited(_attachGuidePersistence());
+    });
     final sw = Stopwatch()..start();
     _setFilter('Daily');
     // Cache common streams once.
@@ -179,8 +176,6 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
           _homeInventoryStream = _db.watchProducts(user.shopId).toMainThread();
           _loadCurrency();
         });
-        // Start the first-run tour once the dashboard has painted.
-        unawaited(_maybeStartTutorial(user));
         // Proactively generate expiry warnings and expired-product notifications
         _db.checkAndNotifyExpiry(user.shopId).catchError((_) {});
         // Self-heal the expiry cache from the batch ledger first (older writes
@@ -201,110 +196,38 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
     });
   }
 
-  /// Opens the interactive tutorial for an account that has never finished it,
-  /// resuming at the step it was left on.
-  Future<void> _maybeStartTutorial(AppUser user) async {
-    if (_onboardingChecked) return;
-    _onboardingChecked = true;
-    try {
-      final done = await _db.getSetting('onboarding_tour_done_${user.id}');
-      if (done == '1' || !mounted) return;
-      _tutorialStartIndex =
-          int.tryParse(await _db.getSetting('onboarding_tour_step_${user.id}') ??
-                  '') ??
-              0;
-      if (!mounted) return;
-      _startTutorial(user);
-    } catch (e) {
-      debugPrint('[TUTORIAL] could not start: $e');
-    }
-  }
-
-  /// Builds the flow for this account's own tabs and shows the overlay.
-  void _startTutorial(
-    AppUser user, {
-    List<TutorialStep>? customSteps,
-    String moduleId = 'main_tour',
-    int startIndex = 0,
-  }) {
-    final items = _getSidebarItems(user);
-    final steps = customSteps ??
-        buildMainTutorialSteps(
-          tabUids: items.map((it) => it.uid).toSet(),
-          isDesktop: MediaQuery.sizeOf(context).width > 900,
-        );
-    if (steps.isEmpty) return;
-    _tutorialEntry?.remove();
-    _tutorialEntry = null;
-    _lastTutorialTab = null;
-    final clampedStart = startIndex.clamp(0, steps.length - 1);
-    final controller = TutorialController(
-      steps: steps,
-      moduleId: moduleId,
-      startIndex: clampedStart,
-      onStepChanged: (index) {
-        if (moduleId == 'main_tour') {
-          _tutorialStartIndex = index;
-          unawaited(
-              _db.saveSetting('onboarding_tour_step_${user.id}', '$index'));
-        }
-        _syncTutorialTab(steps[index]);
-        _raiseTutorial();
-      },
-      onPaused: () => _pauseTutorial(user, moduleId),
-      onFinished: () => _closeTutorial(user, moduleId: moduleId),
-    );
-    _syncTutorialTab(steps[clampedStart]);
-    setState(() => _tutorial = controller);
-    _insertTutorialEntry();
-    _syncGuideOverlay();
-  }
-
-  void _syncTutorialTab(TutorialStep step) {
-    final targetTab = step.openTab;
-    if (targetTab == null || !mounted) return;
+  /// Wires the guide to local settings. Only two boolean preferences are
+  /// stored on this device; no business data or input values are recorded.
+  Future<void> _attachGuidePersistence() async {
+    if (!mounted) return;
     final user = Provider.of<AuthService>(context, listen: false).user;
     if (user == null) return;
-    final items = _getSidebarItems(user);
-    final idx = items.indexWhere((it) => it.uid == targetTab);
-    if (idx != -1 && _selectedIndex != idx) {
-      setState(() => _selectedIndex = idx);
-    }
-  }
-
-  void _insertTutorialEntry() {
-    final controller = _tutorial;
-    if (controller == null) return;
-    _tutorialEntry?.remove();
-    _tutorialEntry = OverlayEntry(
-      builder: (_) => TutorialOverlay(controller: controller),
+    await GuideController.instance.attachPersistence(
+      userId: user.id,
+      load: (key) => _db.getSetting(key),
+      save: (key, value) => _db.saveSetting(key, value),
     );
-    Overlay.of(context, rootOverlay: true).insert(_tutorialEntry!);
   }
 
-  /// Explains whatever the user presses, in Learning Mode or during the tour.
-  /// It never dims or blocks the app, so the user can wander off the script and
-  /// still be taught the control they actually chose.
+  /// One OverlayEntry for the assistant's whole life. Keeping a single entry
+  /// avoids competing overlays, duplicate listeners and stale positions.
   void _syncGuideOverlay() {
     if (!mounted) return;
-    final wanted = _tutorial != null || LearningModeService.instance.isActive;
-    if (!wanted) {
-      _guideEntry?.remove();
-      _guideEntry = null;
-      return;
+    final tick = GuideController.instance.raiseTick;
+    if (_guideEntry == null || tick != _lastGuideRaise) {
+      _lastGuideRaise = tick;
+      _insertGuideEntry();
     }
-    _insertGuideEntry();
   }
 
   void _insertGuideEntry() {
+    final overlay = Overlay.of(context, rootOverlay: true);
     _guideEntry?.remove();
-    _guideEntry = OverlayEntry(
-      builder: (_) => LearningGuideOverlay(
-        section: _guideSectionLabel,
-        controller: _tutorial,
-      ),
+    final entry = OverlayEntry(
+      builder: (_) => GuideAssistantOverlay(section: _guideSectionLabel),
     );
-    Overlay.of(context, rootOverlay: true).insert(_guideEntry!);
+    _guideEntry = entry;
+    overlay.insert(entry);
   }
 
   String _guideSectionLabel() {
@@ -319,88 +242,37 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
     return 'this screen';
   }
 
-  /// Dialogs are routes above the overlay, so re-insert the entry after each
-  /// step change to keep the next hint on top of the page the user just opened.
-  void _raiseTutorial() {
-    if (_tutorialEntry == null) return;
+  /// Dialogs are routes above the overlay, so re-insert the assistant above
+  /// the page the user just opened. This is its only lifecycle rule.
+  void _raiseGuide() {
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted || _tutorialEntry == null) return;
-      _insertTutorialEntry();
-      // Keep the press-explainer above the dialog the step just opened.
-      _syncGuideOverlay();
+      if (!mounted) return;
+      _insertGuideEntry();
     });
   }
 
-  /// The application reports a real interaction. Only the step waiting for this
-  /// exact event advances, so unrelated taps can never move the tour along.
-  void _tutorialEvent(String event) {
-    _tutorial?.handleEvent(event);
-    _raiseTutorial();
+  /// A real application event happened. The guide decides what it means; it
+  /// never advances a fixed sequence and never invents a result.
+  void _guideEvent(String event) {
+    GuideObserver.instance.reportEvent(event);
+    _raiseGuide();
   }
 
-  /// Any control anywhere can report what it just did; the explanation must
-  /// then sit above the dialog that control opened.
-  void _onTutorialBridgeEvent(String event) => _raiseTutorial();
-
-  void _pauseTutorial(AppUser user, String moduleId) {
-    final currentIndex = _tutorial?.index ?? _tutorialStartIndex;
-    _tutorialEntry?.remove();
-    _tutorialEntry = null;
-    if (mounted) setState(() => _tutorial = null);
-    _syncGuideOverlay();
-    if (moduleId == 'main_tour') {
-      _tutorialStartIndex = currentIndex;
-      unawaited(
-          _db.saveSetting('onboarding_tour_step_${user.id}', '$currentIndex'));
+  Set<String> _guideSections() {
+    try {
+      final user = Provider.of<AuthService>(context, listen: false).user;
+      if (user == null) return {'overview'};
+      return _getSidebarItems(user).map((it) => it.uid).toSet();
+    } catch (_) {
+      return {'overview'};
     }
   }
 
-  void _closeTutorial(AppUser user, {String moduleId = 'main_tour'}) {
-    _tutorialEntry?.remove();
-    _tutorialEntry = null;
-    if (mounted) setState(() => _tutorial = null);
-    _syncGuideOverlay();
-    if (moduleId == 'main_tour') {
-      _tutorialStartIndex = 0;
-      unawaited(_db.saveSetting('onboarding_tour_done_${user.id}', '1'));
-      unawaited(_db.saveSetting('onboarding_tour_step_${user.id}', '0'));
-    } else {
-      unawaited(
-          _db.saveSetting('tutorial_done_${user.id}_$moduleId', '1'));
-    }
-  }
-
-  /// Replays the walkthrough from the start.
-  void _restartTutorial() {
-    final user = Provider.of<AuthService>(context, listen: false).user;
-    if (user == null) return;
-    _tutorialEntry?.remove();
-    _tutorialEntry = null;
-    _tutorialStartIndex = 0;
-    _startTutorial(user);
-  }
-
-  /// Opens the Learning & Tutorials Hub where users can resume, replay, or
-  /// launch any individual workflow tutorial.
-  Future<void> _openTutorialHub() async {
-    final user = Provider.of<AuthService>(context, listen: false).user;
-    if (user == null) return;
-    final items = _getSidebarItems(user);
-    final modules = buildTutorialModules(
-      tabUids: items.map((it) => it.uid).toSet(),
-      isDesktop: MediaQuery.sizeOf(context).width > 900,
-    );
-    final mainDone =
-        (await _db.getSetting('onboarding_tour_done_${user.id}')) == '1';
-    final mainStep = int.tryParse(
-            await _db.getSetting('onboarding_tour_step_${user.id}') ?? '') ??
-        0;
-    final completedIds = <String>{};
-    for (final m in modules) {
-      if ((await _db.getSetting('tutorial_done_${user.id}_${m.id}')) == '1') {
-        completedIds.add(m.id);
-      }
-    }
+  /// Help sheet: plain step-by-step instructions. Nothing is highlighted, no
+  /// card opens on its own, and no tour is started from here.
+  Future<void> _openHelpHub() async {
+    final topics = GuideTopics.all(_guideSections());
+    final controller = GuideController.instance;
     if (!mounted) return;
     await showModalBottomSheet<void>(
       context: context,
@@ -408,7 +280,6 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
       showDragHandle: true,
       builder: (sheetCtx) {
         final theme = Theme.of(sheetCtx);
-        final canResume = !mainDone && mainStep > 0;
         return SafeArea(
           child: ConstrainedBox(
             constraints: BoxConstraints(
@@ -424,63 +295,15 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(
-                        'Interactive Tutorials',
+                        'Help & how-to',
                         style: theme.textTheme.titleLarge
                             ?.copyWith(fontWeight: FontWeight.w800),
                       ),
                       const SizedBox(height: 4),
                       Text(
-                        'Learn GM Inventory hands-on with guided steps layered over the real app.',
-                        style: theme.textTheme.bodySmall?.copyWith(
-                          color: AppColors.textSecondary,
-                        ),
-                      ),
-                      const SizedBox(height: 12),
-                      Row(
-                        children: [
-                          if (canResume) ...[
-                            Expanded(
-                              child: FilledButton.icon(
-                                onPressed: () {
-                                  Navigator.pop(sheetCtx);
-                                  _startTutorial(user, startIndex: mainStep);
-                                },
-                                icon: const Icon(Icons.play_arrow_rounded),
-                                label: Text('Resume Tour (Step ${mainStep + 1})'),
-                              ),
-                            ),
-                            const SizedBox(width: 8),
-                          ],
-                          Expanded(
-                            child: OutlinedButton.icon(
-                              onPressed: () {
-                                Navigator.pop(sheetCtx);
-                                _restartTutorial();
-                              },
-                              icon: const Icon(Icons.replay_rounded),
-                              label: Text(
-                                  mainDone ? 'Replay Full Tour' : 'Start Full Tour'),
-                            ),
-                          ),
-                        ],
-                      ),
-                      const SizedBox(height: 8),
-                      AnimatedBuilder(
-                        animation: LearningModeService.instance,
-                        builder: (_, __) => SwitchListTile.adaptive(
-                          contentPadding: EdgeInsets.zero,
-                          value: LearningModeService.instance.isActive,
-                          onChanged: LearningModeService.instance.setActive,
-                          title: const Text(
-                            'Explore & Explain (Learning Mode)',
-                            style: TextStyle(
-                                fontSize: 13.5, fontWeight: FontWeight.w700),
-                          ),
-                          subtitle: const Text(
-                            'Tap Export, Delete, or Account actions to see what they do and their real results.',
-                            style: TextStyle(fontSize: 12),
-                          ),
-                        ),
+                        'Pick a task and read the steps. Nothing is highlighted and nothing runs for you.',
+                        style: theme.textTheme.bodySmall
+                            ?.copyWith(color: AppColors.textSecondary),
                       ),
                     ],
                   ),
@@ -489,42 +312,36 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                 Flexible(
                   child: ListView.separated(
                     shrinkWrap: true,
-                    padding: const EdgeInsets.symmetric(vertical: 8),
-                    itemCount: modules.length,
+                    padding: const EdgeInsets.symmetric(vertical: 6),
+                    itemCount: topics.length,
                     separatorBuilder: (_, __) => const Divider(height: 1),
                     itemBuilder: (_, i) {
-                      final m = modules[i];
-                      final isDone = completedIds.contains(m.id);
+                      final topic = topics[i];
                       return ListTile(
                         leading: CircleAvatar(
-                          backgroundColor: (isDone
-                                  ? AppColors.success
-                                  : AppColors.secondary)
-                              .withValues(alpha: 0.12),
+                          backgroundColor:
+                              AppColors.secondary.withValues(alpha: 0.12),
                           child: Icon(
-                            isDone ? Icons.check_rounded : m.icon,
-                            color: isDone
-                                ? AppColors.success
-                                : AppColors.secondary,
+                            _guideWorkflowIcon(topic.id),
+                            color: AppColors.secondary,
                             size: 20,
                           ),
                         ),
                         title: Text(
-                          m.title,
+                          topic.title,
                           style: const TextStyle(fontWeight: FontWeight.w700),
                         ),
-                        subtitle: Text(m.subtitle),
-                        trailing: TextButton(
-                          onPressed: () {
-                            Navigator.pop(sheetCtx);
-                            _startTutorial(
-                              user,
-                              customSteps: m.steps,
-                              moduleId: m.id,
-                            );
-                          },
-                          child: Text(isDone ? 'Replay' : 'Start'),
+                        subtitle: Text(
+                          topic.summary,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
                         ),
+                        trailing: const Icon(Icons.chevron_right_rounded),
+                        onTap: () {
+                          Navigator.pop(sheetCtx);
+                          controller.showTopic(topic);
+                          _raiseGuide();
+                        },
                       );
                     },
                   ),
@@ -535,6 +352,33 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
         );
       },
     );
+  }
+
+  IconData _guideWorkflowIcon(String id) {
+    switch (id) {
+      case 'add_product':
+        return Icons.add_box_rounded;
+      case 'restock':
+        return Icons.add_to_photos_rounded;
+      case 'purchase':
+        return Icons.local_shipping_rounded;
+      case 'pos_sale':
+        return Icons.point_of_sale_rounded;
+      case 'staff':
+        return Icons.people_alt_rounded;
+      case 'branch':
+        return Icons.store_mall_directory_rounded;
+      case 'transfer':
+        return Icons.swap_horiz_rounded;
+      case 'debt_payment':
+        return Icons.account_balance_wallet_rounded;
+      case 'report_export':
+        return Icons.bar_chart_rounded;
+      case 'transactions_export':
+        return Icons.receipt_long_rounded;
+      default:
+        return Icons.school_rounded;
+    }
   }
 
   void _setFilter(String type) {
@@ -712,8 +556,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
 
   @override
   void dispose() {
-    LearningModeService.instance.removeListener(_syncGuideOverlay);
-    TutorialBridge.removeListener(_onTutorialBridgeEvent);
+    GuideController.instance.removeListener(_syncGuideOverlay);
     _guideEntry?.remove();
     _guideEntry = null;
     _scannerController?.dispose();
@@ -726,6 +569,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
   }
 
   void _handleAddToCart(Map<String, dynamic> doc, {bool isQuickSell = false}) {
+    GuideObserver.instance.reportEvent('pos:cart');
     showDialog(
       context: context,
       barrierDismissible: false,
@@ -785,6 +629,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
         'timestamp': DateTime.now().toIso8601String(),
       });
       if (mounted) LoadingOverlay.hide(context);
+      GuideObserver.instance.reportEvent('sale:completed');
       _showSnackBar("Quick Sale Success!");
     } catch (e) {
       if (mounted) LoadingOverlay.hide(context);
@@ -1001,57 +846,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
       floatingActionButton: _buildCorrectFAB(user, sidebarItems),
     );
 
-    return Stack(
-      children: [
-        scaffold,
-        AnimatedBuilder(
-          animation: LearningModeService.instance,
-          builder: (_, __) {
-            if (!LearningModeService.instance.isActive || _tutorial != null) {
-              return const SizedBox.shrink();
-            }
-            return Positioned(
-              bottom: 16,
-              left: 0,
-              right: 0,
-              child: Center(
-                child: Material(
-                  elevation: 6,
-                  borderRadius: BorderRadius.circular(999),
-                  color: AppColors.secondary,
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(
-                        horizontal: 14, vertical: 8),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        const Icon(Icons.school_rounded,
-                            color: Colors.white, size: 16),
-                        const SizedBox(width: 8),
-                        const Text(
-                          'Learning Mode ON',
-                          style: TextStyle(
-                              color: Colors.white,
-                              fontWeight: FontWeight.w700,
-                              fontSize: 12.5),
-                        ),
-                        const SizedBox(width: 8),
-                        InkWell(
-                          onTap: () =>
-                              LearningModeService.instance.setActive(false),
-                          child: const Icon(Icons.close_rounded,
-                              color: Colors.white, size: 16),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-              ),
-            );
-          },
-        ),
-      ],
-    );
+    return scaffold;
   }
 
   Widget? _buildCorrectFAB(AppUser user, List<SidebarItem> items) {
@@ -1228,8 +1023,8 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
         IconButton(
           key: const ValueKey('tour.help'),
           icon: const Icon(Icons.help_outline_rounded),
-          tooltip: 'Interactive tutorials',
-          onPressed: _openTutorialHub,
+          tooltip: 'Help & how-to',
+          onPressed: _openHelpHub,
         ),
         _buildNotificationBadge(user),
         const SizedBox(width: 4),
@@ -1322,8 +1117,8 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                 IconButton(
                   key: const ValueKey('tour.help'),
                   icon: const Icon(Icons.help_outline_rounded),
-                  tooltip: 'Interactive tutorials',
-                  onPressed: _openTutorialHub,
+                  tooltip: 'Help & how-to',
+                  onPressed: _openHelpHub,
                 ),
                 _buildNotificationBadge(user),
                 const SizedBox(width: 8),
@@ -1642,10 +1437,11 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
     final safeIndex = _selectedIndex < items.length ? _selectedIndex : 0;
     _activatedTabs.add(items[safeIndex].uid);
     final activeUid = items[safeIndex].uid;
-    if (_tutorial != null && activeUid != _lastTutorialTab) {
-      _lastTutorialTab = activeUid;
+    if (activeUid != _lastGuideTab) {
+      _lastGuideTab = activeUid;
+      final uid = activeUid;
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) _tutorialEvent('tab:$activeUid');
+        if (mounted) _guideEvent('tab:$uid');
       });
     }
 
@@ -2921,7 +2717,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
   }
 
   void _showAddBranchDialog(String shopId) async {
-    TutorialBridge.emit('dialog:branch');
+    GuideObserver.instance.reportEvent('dialog:branch');
     if (!_planGate(
       allowed: FeatureGatingService.canManageBranches(),
       title: 'Branches are locked',
@@ -2951,6 +2747,8 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
         title: const Text("Create New Branch"),
         content: TextField(
           controller: nameC,
+          onChanged: (v) =>
+              GuideObserver.instance.reportField('branch.name', v),
           decoration: const InputDecoration(labelText: "Branch Name"),
         ),
         actions: [
@@ -2958,12 +2756,19 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
               onPressed: () => Navigator.pop(ctx), child: const Text("Cancel")),
           ElevatedButton(
             onPressed: () async {
-              if (nameC.text.isEmpty) return;
+              if (nameC.text.isEmpty) {
+                GuideObserver.instance.reportValidation(
+                  'branch.name',
+                  'A branch name is required.',
+                );
+                return;
+              }
               await _db.saveBranch({
                 'id': nameC.text.toLowerCase().replaceAll(' ', '_'),
                 'shopId': shopId,
                 'name': nameC.text.trim(),
               });
+              GuideObserver.instance.reportEvent('branch:saved');
               if (ctx.mounted) Navigator.pop(ctx);
             },
             child: const Text("Create"),
@@ -3050,7 +2855,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
     } catch (_) {
       // If the count fails, still let the admin open the wizard.
     }
-    TutorialBridge.emit('dialog:staff');
+    GuideObserver.instance.reportEvent('dialog:staff');
     Navigator.of(context).push(
       MaterialPageRoute(
         builder: (_) => _AddStaffWizard(
@@ -3456,6 +3261,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
   }
 
   void _showCartOverlay() {
+    GuideObserver.instance.reportEvent('dialog:checkout');
     showModalBottomSheet(
       context: context,
       backgroundColor: Colors.transparent,
@@ -3632,6 +3438,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                       });
                     }
                     _clearCart();
+                    GuideObserver.instance.reportEvent('sale:completed');
                     // The dialog was already closed above. Popping again here
                     // removed the dashboard route itself and left Android on a
                     // blank (black) screen after a fast checkout.
@@ -4047,7 +3854,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
   }
 
   void _showQuickRestockDialog(AppUser user, Map<String, dynamic> product) {
-    TutorialBridge.emit('dialog:restock');
+    GuideObserver.instance.reportEvent('dialog:restock');
     final qtyC = TextEditingController();
     final costC =
         TextEditingController(text: (product['buyingPrice'] ?? '').toString());
@@ -4165,11 +3972,16 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                             fontWeight: FontWeight.bold, fontSize: 13)),
                     const SizedBox(height: 8),
                     TextField(
+                      key: const ValueKey('tour.restock.quantity'),
                       controller: qtyC,
                       keyboardType:
                           const TextInputType.numberWithOptions(decimal: true),
                       autofocus: true,
-                      onChanged: (_) => setS(() {}),
+                      onChanged: (v) {
+                        setS(() {});
+                        GuideObserver.instance
+                            .reportField('restock.quantity', v);
+                      },
                       decoration: InputDecoration(
                         hintText: "Enter quantity to restock",
                         prefixIcon: const Icon(Icons.add_box_outlined,
@@ -4357,6 +4169,10 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                 onPressed: () async {
                   final qty = double.tryParse(qtyC.text.trim()) ?? 0;
                   if (qty <= 0) {
+                    GuideObserver.instance.reportValidation(
+                      'restock.quantity',
+                      'Please enter a valid quantity greater than 0.',
+                    );
                     rootScaffoldMessengerKey.currentState!.showSnackBar(
                       const SnackBar(
                           content: Text(
@@ -4383,6 +4199,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                             content: Text("Stock Updated Successfully!"),
                             backgroundColor: AppColors.success),
                       );
+                      GuideObserver.instance.reportEvent('restock:saved');
                     }
                   } catch (e) {
                     rootScaffoldMessengerKey.currentState!.showSnackBar(
@@ -4405,7 +4222,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
   void _showGlobalRestockSearchDialog(AppUser user,
       {bool isForPurchase = false}) {
     final searchC = TextEditingController();
-    TutorialBridge.emit('dialog:restock');
+    GuideObserver.instance.reportEvent('dialog:restock');
     showDialog(
       context: context,
       builder: (ctx) => StatefulBuilder(
@@ -4623,7 +4440,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
 
   void _showAdminPurchaseDialog(AppUser user,
       {Map<String, dynamic>? prefillProduct, bool forceShowSupplier = false}) {
-    TutorialBridge.emit('dialog:purchase');
+    GuideObserver.instance.reportEvent('dialog:purchase');
     if (!_planGate(
       allowed: FeatureGatingService.canAddPurchases(),
       title: 'Purchases are locked',
@@ -4781,6 +4598,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                     const SnackBar(
                         content: Text('Purchase recorded successfully!'),
                         backgroundColor: AppColors.success));
+                GuideObserver.instance.reportEvent('purchase:saved');
               }
             } catch (e) {
               if (ctx.mounted)
@@ -5080,12 +4898,17 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                           children: [
                             Expanded(
                               child: TextField(
+                                  key: const ValueKey('tour.purchase.qty'),
                                   controller: qtyC,
                                   keyboardType:
                                       const TextInputType.numberWithOptions(
                                           decimal: true),
                                   autofocus: true,
-                                  onChanged: (_) => setS(() {}),
+                                  onChanged: (v) {
+                                    setS(() {});
+                                    GuideObserver.instance
+                                        .reportField('purchase.quantity', v);
+                                  },
                                   decoration: const InputDecoration(
                                       labelText: 'Quantity*',
                                       prefixIcon:
@@ -5094,11 +4917,16 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                             const SizedBox(width: 12),
                             Expanded(
                               child: TextField(
+                                  key: const ValueKey('tour.purchase.cost'),
                                   controller: costC,
                                   keyboardType:
                                       const TextInputType.numberWithOptions(
                                           decimal: true),
-                                  onChanged: (_) => setS(() {}),
+                                  onChanged: (v) {
+                                    setS(() {});
+                                    GuideObserver.instance
+                                        .reportField('purchase.unitCost', v);
+                                  },
                                   decoration: const InputDecoration(
                                       labelText: 'Buying Cost*',
                                       prefixText: 'ETB ')),
@@ -5440,13 +5268,12 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                                         content: Text(
                                             'No data for selected period.'),
                                         backgroundColor: AppColors.warning));
-                                if (LearningModeService.instance.isActive) {
-                                  unawaited(LearningModeService.instance.explain(
-                                    context,
-                                    'tour.reports.export',
+                                if (GuideController.instance.autoGuidanceEnabled) {
+                                  unawaited(GuideController.instance.announceAction(
+                                  'tour.reports.export',
                                     outcome:
                                         'No sales matched the selected date range, so no file was generated.',
-                                    outcomeIsError: true,
+                                    isError: true,
                                   ));
                                 }
                               }
@@ -5778,17 +5605,16 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                                       backgroundColor: pathStr == 'Cancelled'
                                           ? AppColors.warning
                                           : AppColors.success));
-                              TutorialBridge.emit(pathStr == 'Cancelled'
+                              GuideObserver.instance.reportEvent(pathStr == 'Cancelled'
                                   ? 'report:export:cancelled'
                                   : 'report:exported');
-                              if (LearningModeService.instance.isActive) {
-                                unawaited(LearningModeService.instance.explain(
-                                  context,
+                              if (GuideController.instance.autoGuidanceEnabled) {
+                                unawaited(GuideController.instance.announceAction(
                                   'tour.reports.export',
                                   outcome: pathStr == 'Cancelled'
                                       ? 'Export was cancelled before saving.'
                                       : 'Report saved to: $pathStr',
-                                  outcomeIsError: pathStr == 'Cancelled',
+                                  isError: pathStr == 'Cancelled',
                                 ));
                               }
                             }
@@ -6257,13 +6083,12 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                             const SnackBar(
                                 content: Text('No data for selected period.'),
                                 backgroundColor: AppColors.warning));
-                        if (LearningModeService.instance.isActive && mounted) {
-                          unawaited(LearningModeService.instance.explain(
-                            context,
-                            'tour.transactions.export',
+                        if (GuideController.instance.autoGuidanceEnabled && mounted) {
+                          unawaited(GuideController.instance.announceAction(
+                                  'tour.transactions.export',
                             outcome:
                                 'No transactions matched the current branch and date filter.',
-                            outcomeIsError: true,
+                            isError: true,
                           ));
                         }
                         return;
@@ -6362,26 +6187,24 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                       }
 
                       if (mounted && pathStr != "Cancelled") {
-                        TutorialBridge.emit('transactions:exported');
+                        GuideObserver.instance.reportEvent('transactions:exported');
                         rootScaffoldMessengerKey.currentState!.showSnackBar(
                             SnackBar(
                                 content: Text("Export saved: $pathStr"),
                                 backgroundColor: AppColors.success));
-                        if (LearningModeService.instance.isActive) {
-                          unawaited(LearningModeService.instance.explain(
-                            context,
-                            'tour.transactions.export',
+                        if (GuideController.instance.autoGuidanceEnabled) {
+                          unawaited(GuideController.instance.announceAction(
+                                  'tour.transactions.export',
                             outcome: 'Transactions exported to: $pathStr',
                           ));
                         }
                       } else if (mounted && pathStr == "Cancelled") {
-                        TutorialBridge.emit('transactions:export:cancelled');
-                        if (LearningModeService.instance.isActive) {
-                        unawaited(LearningModeService.instance.explain(
-                          context,
-                          'tour.transactions.export',
+                        GuideObserver.instance.reportEvent('transactions:export:cancelled');
+                        if (GuideController.instance.autoGuidanceEnabled) {
+                        unawaited(GuideController.instance.announceAction(
+                                  'tour.transactions.export',
                             outcome: 'Export was cancelled before saving.',
-                            outcomeIsError: true,
+                            isError: true,
                           ));
                         }
                       }
@@ -6709,7 +6532,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
       message:
           'Moving stock between branches needs a plan with multi-branch management.',
     )) return;
-    TutorialBridge.emit('dialog:transfer');
+    GuideObserver.instance.reportEvent('dialog:transfer');
     showDialog(
       context: context,
       builder: (ctx) => _InteractiveTransferStockDialog(
@@ -7254,10 +7077,9 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                   trailing: const Icon(Icons.chevron_right_rounded,
                       color: AppColors.danger),
                   onTap: () async {
-                    if (LearningModeService.instance.isActive) {
-                      await LearningModeService.instance.explain(
-                        context,
-                        'tour.settings.deleteShop',
+                    if (GuideController.instance.autoGuidanceEnabled) {
+                      await GuideController.instance.explainAction(
+                                  'tour.settings.deleteShop',
                       );
                       return;
                     }
@@ -7418,10 +7240,9 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                 trailing: const Icon(Icons.chevron_right_rounded,
                     color: AppColors.danger),
                 onTap: () async {
-                  if (LearningModeService.instance.isActive) {
-                    await LearningModeService.instance.explain(
-                      context,
-                      'tour.settings.deleteAccount',
+                  if (GuideController.instance.autoGuidanceEnabled) {
+                    await GuideController.instance.explainAction(
+                                  'tour.settings.deleteAccount',
                     );
                     return;
                   }
@@ -7658,7 +7479,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
   }
 
   void _showMoreBottomSheet(BuildContext ctx, List<SidebarItem> items) {
-    _tutorialEvent('more:open');
+    _guideEvent('more:open');
     final allItems = _getSidebarItems(
       Provider.of<AuthService>(ctx, listen: false).user!,
     );
@@ -7941,7 +7762,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
     int currentStep =
         0; // 0: Basic Info & Branch, 1: Pricing & Stock, 2: Batch & Review
 
-    _tutorialEvent('product:dialog');
+    _guideEvent('product:dialog');
     showDialog(
       context: context,
       builder: (c) => StatefulBuilder(
@@ -8044,7 +7865,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
               if (c.mounted) {
                 LoadingOverlay.hide(context);
                 _showSnackBar('Product Saved Successfully!');
-                _tutorialEvent('product:saved');
+                _guideEvent('product:saved');
                 Navigator.pop(c);
               }
             } catch (e) {
@@ -8207,7 +8028,11 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                         controller: nameC,
                         enabled: !isBatchEdit,
                         autofocus: true,
-                        onChanged: (_) => setS(() {}),
+                        onChanged: (v) {
+                          setS(() {});
+                          GuideObserver.instance
+                              .reportField('add_product.name', v);
+                        },
                         decoration: const InputDecoration(
                           labelText: "Product Name*",
                           hintText: "e.g. Paracetamol 500mg",
@@ -8219,7 +8044,11 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                       TextField(
                           key: const ValueKey('tour.product.barcode'),
                         controller: barC,
-                        onChanged: (_) => setS(() {}),
+                        onChanged: (v) {
+                          setS(() {});
+                          GuideObserver.instance
+                              .reportField('add_product.barcode', v);
+                        },
                         decoration: InputDecoration(
                           labelText: "Barcode (Optional)",
                           hintText: "Scan or enter barcode number",
@@ -8253,6 +8082,8 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                           );
                           if (picked != null) {
                             setS(() => expiryDate = picked);
+                            GuideObserver.instance
+                                .reportField('add_product.expiry', 'set');
                           }
                         },
                         child: InputDecorator(
@@ -8396,7 +8227,11 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                                   const TextInputType.numberWithOptions(
                                       decimal: true),
                               autofocus: true,
-                              onChanged: (_) => setS(() {}),
+                              onChanged: (v) {
+                                setS(() {});
+                                GuideObserver.instance
+                                    .reportField('add_product.buy', v);
+                              },
                               decoration: InputDecoration(
                                 labelText: "Buying Cost*",
                                 prefixText: "ETB ",
@@ -8417,7 +8252,11 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                               keyboardType:
                                   const TextInputType.numberWithOptions(
                                       decimal: true),
-                              onChanged: (_) => setS(() {}),
+                              onChanged: (v) {
+                                setS(() {});
+                                GuideObserver.instance
+                                    .reportField('add_product.sell', v);
+                              },
                               decoration: InputDecoration(
                                 labelText: "Selling Price",
                                 prefixText: "ETB ",
@@ -8492,7 +8331,11 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                               keyboardType:
                                   const TextInputType.numberWithOptions(
                                       decimal: true),
-                              onChanged: (_) => setS(() {}),
+                              onChanged: (v) {
+                                setS(() {});
+                                GuideObserver.instance
+                                    .reportField('add_product.qty', v);
+                              },
                               decoration: const InputDecoration(
                                 labelText: "Initial Quantity*",
                                 prefixIcon: Icon(Icons.inventory_2_outlined,
@@ -8507,7 +8350,11 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                                 key: const ValueKey('tour.product.threshold'),
                               controller: thresholdC,
                               keyboardType: TextInputType.number,
-                              onChanged: (_) => setS(() {}),
+                              onChanged: (v) {
+                                setS(() {});
+                                GuideObserver.instance
+                                    .reportField('add_product.threshold', v);
+                              },
                               decoration: const InputDecoration(
                                 labelText: "Low Stock Alert",
                                 prefixIcon: Icon(
@@ -8687,6 +8534,10 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                       onPressed: () {
                         if (currentStep == 0) {
                           if (nameC.text.trim().isEmpty) {
+                            GuideObserver.instance.reportValidation(
+                              'add_product.name',
+                              'Please enter a product name to continue.',
+                            );
                             rootScaffoldMessengerKey.currentState!.showSnackBar(
                               const SnackBar(
                                   content: Text(
@@ -8695,10 +8546,15 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                             return;
                           }
                           setS(() => currentStep = 1);
-                          _tutorialEvent('product:step1');
+                          _guideEvent('product:step1');
                         } else if (currentStep == 1) {
                           if (buyC.text.trim().isEmpty ||
                               qtyC.text.trim().isEmpty) {
+                            final missingBuy = buyC.text.trim().isEmpty;
+                            GuideObserver.instance.reportValidation(
+                              missingBuy ? 'add_product.buy' : 'add_product.qty',
+                              'Please enter buying price and stock quantity.',
+                            );
                             rootScaffoldMessengerKey.currentState!.showSnackBar(
                               const SnackBar(
                                   content: Text(
@@ -8707,7 +8563,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                             return;
                           }
                           setS(() => currentStep = 2);
-                          _tutorialEvent('product:step2');
+                          _guideEvent('product:step2');
                         }
                       },
                       icon: const Icon(Icons.arrow_forward_rounded, size: 16),
@@ -10678,6 +10534,7 @@ class _AddStaffWizardState extends State<_AddStaffWizard> {
         content: Text('Staff account created successfully!'),
         backgroundColor: AppColors.success,
       ));
+      GuideObserver.instance.reportEvent('staff:saved');
     } catch (e) {
       if (mounted) {
         setState(() => _error = describeError(e).oneLine);
@@ -13434,6 +13291,7 @@ class _InteractiveTransferStockDialogState
                             duration: Duration(seconds: 2),
                           ),
                         );
+                        GuideObserver.instance.reportEvent('transfer:saved');
                       } catch (e) {
                         if (mounted) setState(() => _isTransferring = false);
                         rootScaffoldMessengerKey.currentState!.showSnackBar(

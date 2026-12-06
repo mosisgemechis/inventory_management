@@ -253,3 +253,6 @@ temp_tts/
 narration_timing.json
 word_timings.json
 test_subs.vtt
+
+# VPS SSH key + credentials (local only)
+.vps/

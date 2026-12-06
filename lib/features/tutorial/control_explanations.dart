@@ -1,7 +1,3 @@
-import 'package:flutter/material.dart';
-
-import '../../core/constants/colors.dart';
-
 /// Accurate, implementation-grounded explanation for an interactive control.
 class ControlExplanation {
   const ControlExplanation({
@@ -57,10 +53,10 @@ class TutorialExplainRegistry {
     ),
     'tour.help': ControlExplanation(
       id: 'tour.help',
-      title: 'Interactive Tutorials Hub',
+      title: 'GM Inventory Guide',
       section: 'Header',
       whatItDoes:
-          'Opens the Tutorials Hub where you can resume, replay, or launch step-by-step guides for any section, or toggle Explore & Explain Learning Mode.',
+          'Opens the interactive tutorials, where you can start, resume or replay the full walkthrough or restart one topic. The tour highlights the real control and adapts to what you actually do.',
       whenToUse: 'Anytime you want guidance on a workflow.',
       dataImpact: 'Saves tutorial progress locally on this device only.',
     ),
@@ -357,141 +353,3 @@ class TutorialExplainRegistry {
     return all[key];
   }
 }
-
-/// Manages application-wide Learning Mode ("Explore & Explain") so users can
-/// inspect any control and see event-aware explanations outside the tour.
-class LearningModeService extends ChangeNotifier {
-  LearningModeService._();
-
-  static final LearningModeService instance = LearningModeService._();
-
-  bool _active = false;
-  bool get isActive => _active;
-
-  void setActive(bool value) {
-    if (_active == value) return;
-    _active = value;
-    notifyListeners();
-  }
-
-  void toggle() => setActive(!_active);
-
-  /// Shows a compact, non-blocking contextual explanation card for [key]
-  /// (and optional [outcome] after an async action completes).
-  Future<void> explain(
-    BuildContext context,
-    String key, {
-    String? outcome,
-    bool outcomeIsError = false,
-  }) async {
-    final info = TutorialExplainRegistry.lookup(key);
-    if (info == null) return;
-    await showDialog<void>(
-      context: context,
-      builder: (ctx) {
-        final isDark = Theme.of(ctx).brightness == Brightness.dark;
-        return AlertDialog(
-          shape:
-              RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
-          titlePadding: const EdgeInsets.fromLTRB(20, 18, 20, 6),
-          contentPadding: const EdgeInsets.fromLTRB(20, 4, 20, 14),
-          title: Row(
-            children: [
-              Icon(
-                info.isDestructive
-                    ? Icons.warning_amber_rounded
-                    : Icons.lightbulb_outline_rounded,
-                color:
-                    info.isDestructive ? AppColors.danger : AppColors.secondary,
-                size: 22,
-              ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      info.section.toUpperCase(),
-                      style: const TextStyle(
-                        fontSize: 10.5,
-                        fontWeight: FontWeight.w700,
-                        color: AppColors.secondary,
-                        letterSpacing: 0.6,
-                      ),
-                    ),
-                    Text(
-                      info.title,
-                      style: const TextStyle(
-                        fontSize: 16.5,
-                        fontWeight: FontWeight.w800,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ],
-          ),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(info.whatItDoes, style: const TextStyle(fontSize: 13.5)),
-              const SizedBox(height: 10),
-              Text(
-                'When to use: ${info.whenToUse}',
-                style: TextStyle(
-                  fontSize: 12.5,
-                  color: isDark
-                      ? const Color(0xFFB6C2D2)
-                      : const Color(0xFF475569),
-                ),
-              ),
-              const SizedBox(height: 6),
-              Text(
-                'Data impact: ${info.dataImpact}',
-                style: TextStyle(
-                  fontSize: 12.5,
-                  fontWeight: FontWeight.w600,
-                  color: info.isDestructive
-                      ? AppColors.danger
-                      : AppColors.secondary,
-                ),
-              ),
-              if (outcome != null) ...[
-                const SizedBox(height: 10),
-                Container(
-                  width: double.infinity,
-                  padding: const EdgeInsets.all(10),
-                  decoration: BoxDecoration(
-                    color: (outcomeIsError
-                            ? AppColors.danger
-                            : AppColors.success)
-                        .withValues(alpha: 0.12),
-                    borderRadius: BorderRadius.circular(10),
-                  ),
-                  child: Text(
-                    outcome,
-                    style: TextStyle(
-                      fontSize: 12.5,
-                      fontWeight: FontWeight.w600,
-                      color: outcomeIsError
-                          ? AppColors.danger
-                          : AppColors.success,
-                    ),
-                  ),
-                ),
-              ],
-            ],
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(ctx),
-              child: const Text('Got it'),
-            ),
-          ],
-        );
-      },
-    );
-  }
-}
-
