@@ -2281,7 +2281,98 @@ class SyncEngineService {
               payload['batchId']?.toString() ?? payload['batch_id']?.toString();
         }
 
-        await _db.into(_db.sales).insertOnConflictUpdate(
+        // A refund that was DISPOSED (damaged / expired / unsellable) only moves
+        // money: the units never return to the shelf. The disposition travels
+        // with the event, so a receiving device must not restock either.
+        final rawReturns = payload['returnToInventory'] ??
+            payload['return_to_inventory'];
+        final incomingDisposition =
+            (payload['disposition'] ?? '').toString().toLowerCase();
+        final incomingReturnsToStock = rawReturns is bool
+            ? rawReturns
+            : (rawReturns != null
+                ? !(rawReturns == false || rawReturns == 0 ||
+                    rawReturns.toString().toLowerCase() == 'false')
+                : !const ['disposed', 'damaged', 'discarded', 'scrapped']
+                    .contains(incomingDisposition));
+
+        if (!isNewSale) {
+          // Existing sale: merge only the fields this event actually carries.
+          // Replacing the whole row used to zero out debtRemaining, isDebt and
+          // refundedQuantity whenever an update (a payment, a refund, a stock
+          // fix) omitted them - a partial payment then read as "paid in full".
+          Value<double> dOf(List<String> keys) {
+            for (final k in keys) {
+              if (payload.containsKey(k) && payload[k] != null) {
+                return Value(_toDouble(payload[k]));
+              }
+            }
+            return const Value.absent();
+          }
+
+          Value<bool> bOf(List<String> keys) {
+            for (final k in keys) {
+              if (payload.containsKey(k) && payload[k] != null) {
+                final v = payload[k];
+                return Value(v == true || v == 1 || v == 'true');
+              }
+            }
+            return const Value.absent();
+          }
+
+          String? sOf(List<String> keys) {
+            for (final k in keys) {
+              if (payload.containsKey(k) && payload[k] != null) {
+                return payload[k].toString();
+              }
+            }
+            return null;
+          }
+
+          await (_db.update(_db.sales)..where((t) => t.id.equals(recordId)))
+              .write(
+            SalesCompanion(
+              branchId: sOf(['branchId', 'branch_id']) != null
+                  ? Value(sOf(['branchId', 'branch_id'])!)
+                  : const Value.absent(),
+              itemId: sOf(['itemId', 'item_id']) != null
+                  ? Value(sOf(['itemId', 'item_id'])!)
+                  : const Value.absent(),
+              itemName: sOf(['itemName', 'item_name']) != null
+                  ? Value(sOf(['itemName', 'item_name'])!)
+                  : const Value.absent(),
+              quantity: dOf(['quantity']),
+              totalPrice: dOf(['totalPrice', 'total_price']),
+              profit: dOf(['profit']),
+              userId: sOf(['userId', 'user_id']) != null
+                  ? Value(sOf(['userId', 'user_id'])!)
+                  : const Value.absent(),
+              username: sOf(['username']) != null
+                  ? Value(sOf(['username'])!)
+                  : const Value.absent(),
+              customerName: sOf(['customerName', 'customer_name']) != null
+                  ? Value(sOf(['customerName', 'customer_name'])!)
+                  : const Value.absent(),
+              isDebt: bOf(['isDebt', 'is_debt']),
+              amountPaid: dOf(['amountPaid', 'amount_paid']),
+              debtRemaining: dOf(['debtRemaining', 'debt_remaining']),
+              saleGroupId: sOf(['saleGroupId', 'sale_group_id']) != null
+                  ? Value(sOf(['saleGroupId', 'sale_group_id'])!)
+                  : const Value.absent(),
+              // Refunded quantity only ever moves forward, so a stale event can
+              // never erase a refund recorded here.
+              refundedQuantity: Value(remoteRefunded > localRefunded
+                  ? remoteRefunded
+                  : localRefunded),
+              batchId: persistedBatchId != null
+                  ? Value(persistedBatchId)
+                  : const Value.absent(),
+              syncStatus: const Value('synced'),
+              lastModified: Value(DateTime.now().toUtc()),
+            ),
+          );
+        } else {
+          await _db.into(_db.sales).insertOnConflictUpdate(
               SalesCompanion.insert(
                 id: recordId,
                 shopId: payload['shopId']?.toString() ??
@@ -2333,6 +2424,7 @@ class SyncEngineService {
                 lastModified: Value(DateTime.now().toUtc()),
               ),
             );
+        }
 
         // Resolve 'unknown' username from cached local users by userId.
         final insertedUserId = payload['userId']?.toString() ??
@@ -2431,7 +2523,7 @@ class SyncEngineService {
           final allocations = _parseBatchAllocationsHelper(
               targetBatchId, rawAllocations, saleQty);
 
-          if (allocations.isNotEmpty && deltaRefund > 0) {
+          if (incomingReturnsToStock && allocations.isNotEmpty && deltaRefund > 0) {
             double remainingRefund = deltaRefund;
             double alreadyRefundedCount = localRefunded;
 

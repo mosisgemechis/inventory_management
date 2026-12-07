@@ -87,14 +87,29 @@ def send_email(to: str, subject: str, html: str) -> bool:
 
     resend.api_key = settings.RESEND_API_KEY.strip()
     try:
-        resend.Emails.send(
-            {
+        # The Resend SDK posts without a timeout, so a slow connection could
+        # stall a signup request for a minute. Call the API directly with a
+        # hard deadline instead.
+        import httpx
+
+        response = httpx.post(
+            "https://api.resend.com/emails",
+            headers={
+                "Authorization": f"Bearer {resend.api_key}",
+                "Content-Type": "application/json",
+            },
+            json={
                 "from": settings.EMAIL_FROM,
                 "to": [to],
                 "subject": subject,
                 "html": html,
-            }
+            },
+            timeout=10.0,
         )
+        if response.status_code >= 400:
+            raise RuntimeError(
+                f"Resend HTTP {response.status_code}: {response.text[:200]}"
+            )
         logger.info("Email sent to %s", to)
         return True
     except Exception as exc:  # network, auth, validation, rate limits

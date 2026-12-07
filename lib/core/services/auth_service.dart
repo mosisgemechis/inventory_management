@@ -1013,32 +1013,32 @@ class AuthService with ChangeNotifier {
         await DatabaseService().saveSetting('needs_security_setup', 'false');
       } catch (_) {}
 
-      // 1. Stop subscriptions that can trigger user-state changes
+      // 1. Leave the session immediately: the login screen must appear the
+      //    moment the user taps Logout. Everything below is cleanup and can be
+      //    slow (stopping sync, writing settings), but it no longer blocks the
+      //    UI.
+      _user = null;
+      notifyListeners();
+      debugPrint('[AUTH] User state reset');
+
+      // 2. Stop subscriptions that can trigger user-state changes
       await _userWatchSub?.cancel();
       _userWatchSub = null;
 
-      // 2. Pause sync BEFORE touching the database so we don't race
+      // 3. Pause sync BEFORE touching the database so we don't race
       debugPrint('[AUTH] Stopping sync');
       await systemProvider?.pauseSync();
       debugPrint('[AUTH] Sync stopped');
 
-      // 3. Clear subscription state
+      // 4. Clear subscription state
       SubscriptionService().clear();
 
-      // 4. Clear ALL session data from DB & identity tokens (single batch, no concurrent writes)
+      // 5. Clear ALL session data from DB & identity tokens (single batch, no concurrent writes)
       await DatabaseService().clearCachedUser();
       await IdentityService(DatabaseService()).clearIdentity();
       debugPrint('[AUTH] Session cleared');
 
-      // 5. Reset in-memory user and IMMEDIATELY notify (synchronous)
-      _user = null;
-      debugPrint('[AUTH] User state reset');
-
-      // 6. Notify listeners FIRST so Consumer rebuilds to LoginScreen
-      notifyListeners();
-      debugPrint('[AUTH] Returned to login');
-
-      // 7. Pop any lingering dialogs/modals after the rebuild
+      // 6. Pop any lingering dialogs/modals after the rebuild
       WidgetsBinding.instance.addPostFrameCallback((_) {
         try {
           if (rootNavigatorKey.currentState != null &&

@@ -2237,6 +2237,9 @@ def _apply_entity_mutation(
 
                 if allowed_refund > 0:
                     sale.refunded_quantity = already_refunded + allowed_refund
+                    # Persist the disposition so every device (and every later
+                    # replay of this sale) knows the units were not restocked.
+                    sale.return_to_inventory = returns_to_stock
                     sale.version += 1
                     sale.updated_at = now
 
@@ -2386,6 +2389,10 @@ def _apply_entity_mutation(
 
                 refunded_quantity=float(payload.get("refundedQuantity") or payload.get("refunded_quantity") or 0.0),
 
+                return_to_inventory=str(payload.get("disposition") or "").lower() not in (
+                    "disposed", "damaged", "discarded", "scrapped"
+                ) and payload.get("returnToInventory", payload.get("return_to_inventory", True)) is not False,
+
                 batch_id=payload.get("batchId") or payload.get("batch_id"),
 
                 version=1,
@@ -2420,6 +2427,14 @@ def _apply_entity_mutation(
 
             if "profit" in payload: sale.profit = float(payload.get("profit") or 0.0)
 
+            if "customerName" in payload or "customer_name" in payload:
+                sale.customer_name = payload.get("customerName", payload.get("customer_name"))
+
+            if "itemName" in payload or "item_name" in payload:
+                _incoming_name = payload.get("itemName", payload.get("item_name"))
+                if _incoming_name:
+                    sale.item_name = str(_incoming_name)
+
             if "amountPaid" in payload or "amount_paid" in payload: sale.amount_paid = float(payload.get("amountPaid") or payload.get("amount_paid") or 0.0)
 
             if "debtRemaining" in payload or "debt_remaining" in payload: sale.debt_remaining = float(payload.get("debtRemaining") or payload.get("debt_remaining") or 0.0)
@@ -2427,6 +2442,18 @@ def _apply_entity_mutation(
             if "isDebt" in payload or "is_debt" in payload: sale.is_debt = bool(payload.get("isDebt") or payload.get("is_debt"))
 
             if "refundedQuantity" in payload or "refunded_quantity" in payload: sale.refunded_quantity = float(payload.get("refundedQuantity") or payload.get("refunded_quantity") or 0.0)
+
+            if (
+                "returnToInventory" in payload
+                or "return_to_inventory" in payload
+                or "disposition" in payload
+            ):
+                _raw_ret = payload.get("returnToInventory", payload.get("return_to_inventory"))
+                if _raw_ret is None:
+                    _raw_ret = str(payload.get("disposition") or "").lower() not in (
+                        "disposed", "damaged", "discarded", "scrapped"
+                    )
+                sale.return_to_inventory = bool(_raw_ret)
 
 
 

@@ -317,6 +317,61 @@ def initial_data_sync(
 
 
 
+def _authoritative_sale_payload(db: Session, ev: OutboxEvent, payload: dict) -> dict:
+    """Overlay the stored sale row on top of an event payload.
+
+    Client sale events can be partial (a debt payment, a refund, a stock fix).
+    Shipping the raw payload made receiving devices reset every field it left
+    out - a partial payment arrived as "paid in full" and a refund's money
+    vanished. The server row is the source of truth, so merge it in.
+    """
+    if not ev.entity_id:
+        return payload
+    sale = (
+        db.query(SaleModel)
+        .filter(
+            SaleModel.id == ev.entity_id,
+            SaleModel.business_id == ev.business_id,
+        )
+        .first()
+    )
+    if sale is None or sale.is_deleted:
+        return payload
+
+    merged = dict(payload)
+    merged.update(
+        {
+            "id": sale.id,
+            "shopId": sale.business_id,
+            "businessId": sale.business_id,
+            "branchId": sale.branch_id or "main",
+            "itemId": sale.item_id,
+            "itemName": sale.item_name,
+            "quantity": sale.quantity,
+            "totalPrice": sale.total_price,
+            "profit": sale.profit,
+            "userId": sale.user_id,
+            "username": sale.username,
+            "customerName": sale.customer_name,
+            "isDebt": bool(sale.is_debt),
+            "amountPaid": sale.amount_paid,
+            "debtRemaining": sale.debt_remaining,
+            "refundedQuantity": sale.refunded_quantity,
+            "returnToInventory": bool(sale.return_to_inventory),
+            "timestamp": sale.timestamp.isoformat() if sale.timestamp else None,
+        }
+    )
+    if sale.batch_id:
+        merged["batchId"] = sale.batch_id
+        try:
+            decoded = json.loads(sale.batch_id)
+            if isinstance(decoded, list) and decoded:
+                merged["batchAllocations"] = decoded
+        except Exception:
+            pass
+    return merged
+
+
 @router.get("/pull", status_code=status.HTTP_200_OK)
 def pull_sync_deltas(
     shopId: Optional[str] = None,
@@ -417,6 +472,15 @@ def pull_sync_deltas(
                 payload_data["shopId"] = ev.business_id
             if "businessId" not in payload_data or not payload_data["businessId"]:
                 payload_data["businessId"] = ev.business_id
+
+            # Sales events are often PARTIAL updates (a debt payment, a refund, a
+            # stock correction). Shipping the raw client payload made receiving
+            # devices reset every field the payload omitted - a partial payment
+            # showed up as "paid in full" and a refund's money vanished.
+            # Project the authoritative server row over the event payload so a
+            # device always receives the complete sale state.
+            if ev.entity_type in ("sale", "sales"):
+                payload_data = _authoritative_sale_payload(db, ev, payload_data)
 
         changes.append({
             "id": ev.event_id,

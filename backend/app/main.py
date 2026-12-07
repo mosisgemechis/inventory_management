@@ -80,6 +80,8 @@ def _run_migrations():
             ("subscriptions", "pending_effective_date", "DATETIME"),
             ("subscriptions", "pending_add_ons", "TEXT"),
             ("subscriptions", "pending_price", "FLOAT"),
+            # Refund disposition: keeps disposed refunds from restocking other devices.
+            ("sales", "return_to_inventory", "BOOLEAN DEFAULT 1"),
         ]
         for table, col, col_type in migrations:
             try:

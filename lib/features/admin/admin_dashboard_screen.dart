@@ -7092,20 +7092,36 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                       final hasGoogle = methods['google_connected'] == true;
                       final hasPassword =
                           methods['password_configured'] == true;
-                      if (hasGoogle) {
+                      // Always verify against the server. The local password hash
+                      // can be a bcrypt value while the old check compared a
+                      // sha256 digest, so Delete Shop rejected correct passwords.
+                      {
                         deletionToken = await showDialog<String>(
                           context: context,
                           builder: (c) => _ShopDeleteVerificationDialog(
-                            allowPassword: hasPassword,
+                            allowPassword: hasPassword || !hasGoogle,
                             auth: shopAuth,
                           ),
                         );
                         googleVerified = deletionToken != null;
                         if (!googleVerified) return;
                       }
-                    } catch (_) {
-                      // Offline or unverifiable: keep the existing password check.
+                    } catch (e) {
+                      // Deleting the shop is a server-side action: without a
+                      // verified identity there is nothing safe to do locally.
+                      if (mounted) {
+                        rootScaffoldMessengerKey.currentState?.showSnackBar(
+                          SnackBar(
+                            content: Text(
+                                'Deleting the shop needs an internet connection. '
+                                '${describeError(e).oneLine}'),
+                            backgroundColor: AppColors.danger,
+                          ),
+                        );
+                      }
+                      return;
                     }
+                    if (deletionToken == null) return;
 
                     final passC = TextEditingController();
                     final confirm = googleVerified
@@ -7247,16 +7263,18 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                     return;
                   }
                   final auth = Provider.of<AuthService>(context, listen: false);
-                  Map<String, dynamic> methods;
+                  // Account deletion is verified on the server, so a failed
+                  // methods probe (offline, slow API) must not disable the
+                  // button - it would just look broken.
+                  Map<String, dynamic> methods = const {
+                    'password_configured': true,
+                    'google_connected': false,
+                  };
                   try {
                     methods = await auth.securityMethods();
                   } catch (e) {
-                    rootScaffoldMessengerKey.currentState
-                        ?.showSnackBar(SnackBar(
-                      content: Text(describeError(e).oneLine),
-                      backgroundColor: AppColors.danger,
-                    ));
-                    return;
+                    debugPrint(
+                        '[DELETE ACCOUNT] Could not load security methods: $e');
                   }
                   if (!mounted) return;
                   final deleted = await showDialog<bool>(

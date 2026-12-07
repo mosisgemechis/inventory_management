@@ -91,7 +91,9 @@ def clear_cache() -> None:
 
 
 def _timeout() -> float:
-    return max(0.5, float(settings.EMAIL_DNS_TIMEOUT_SECONDS or 2.5))
+    # Keep every lookup short: this runs inside the signup request, and a slow
+    # resolver used to add several seconds per lookup (MX + A + AAAA + NS).
+    return max(0.4, min(2.0, float(settings.EMAIL_DNS_TIMEOUT_SECONDS or 1.2)))
 
 
 def _resolver(timeout: float) -> "dns.resolver.Resolver":
@@ -189,17 +191,9 @@ def _lookup_domain(domain: str) -> DomainOutcome:
     if addresses:
         return DomainOutcome(True)
 
-    # Determine whether the domain exists at all so the message is actionable.
-    try:
-        _resolver(_timeout()).resolve(domain, "NS", search=False)
-        reason = REASON_NO_MAIL
-    except dns.resolver.NXDOMAIN:
-        reason = REASON_NOT_FOUND
-    except dns.exception.Timeout:
-        return DomainOutcome(False, REASON_TIMEOUT, suggest_domain(domain))
-    except (dns.resolver.NoAnswer, dns.resolver.NoNameservers, dns.exception.DNSException):
-        reason = REASON_NO_MAIL
-    return DomainOutcome(False, reason, suggest_domain(domain))
+    # No MX and no address: treat it as undeliverable without another lookup.
+    # The extra NS probe only added latency to the signup request.
+    return DomainOutcome(False, REASON_NO_MAIL, suggest_domain(domain))
 
 
 def _outcome_for(domain: str) -> DomainOutcome:

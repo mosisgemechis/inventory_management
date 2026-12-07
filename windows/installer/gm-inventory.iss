@@ -9,7 +9,7 @@
 ; Output: dist\GM-Inventory-Setup.exe
 
 #define MyAppName "GM Inventory"
-#define MyAppVersion "1.1.0"
+#define MyAppVersion "1.1.1"
 #define MyAppPublisher "GM Software"
 #define MyAppExeName "inventory_manager.exe"
 #define MyAppId "{{7C1B3E52-5A4F-4A9E-9F7B-2F0D6C3A8B41}"
@@ -58,12 +58,15 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 
 [Files]
 Source: "..\..\build\windows\x64\runner\Release\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+; Microsoft Visual C++ runtime, installed only when the system lacks it.
+Source: "..\..\tmp\vc_redist.x64.exe"; DestDir: "{tmp}"; Flags: deleteafterinstall
 
 [Icons]
 Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; Tasks: desktopicon
 
 [Run]
+Filename: "{tmp}\vc_redist.x64.exe"; Parameters: "/install /quiet /norestart"; StatusMsg: "Installing Microsoft Visual C++ runtime..."; Check: NeedsVCRuntime; Flags: waituntilterminated
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent unchecked
 
 [UninstallDelete]
@@ -72,3 +75,10 @@ Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChang
 ; upgrade keeps every product, sale and customer record.
 Type: filesandordirs; Name: "{app}\data"
 Type: files; Name: "{app}\*.log"
+
+[Code]
+function NeedsVCRuntime(): Boolean;
+begin
+  Result := not (FileExists(ExpandConstant('{sys}\vcruntime140.dll')) and
+                 FileExists(ExpandConstant('{sys}\msvcp140.dll')));
+end;
