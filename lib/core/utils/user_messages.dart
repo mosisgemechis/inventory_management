@@ -188,8 +188,8 @@ UserMessage httpMessage(
       );
     case 401:
       return UserMessage(
-        title: 'Session expired',
-        message: 'Your session has expired. Please sign in again.',
+        title: detail != null ? 'Sign-in failed' : 'Session expired',
+        message: detail ?? 'Your session has expired. Please sign in again.',
         action: fallbackAction,
         technical: technical,
       );

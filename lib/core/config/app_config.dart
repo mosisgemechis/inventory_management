@@ -26,7 +26,7 @@ abstract final class AppConfig {
   /// (staging host, LAN server) without editing this file.
   static const String productionBaseUrl = String.fromEnvironment(
     'API_BASE_URL',
-    defaultValue: 'http://162.35.15.224',
+    defaultValue: 'https://api.gminventoryhq.com',
   );
 
   static const String _buildTimeUrl = String.fromEnvironment('API_BASE_URL');
