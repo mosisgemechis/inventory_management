@@ -36,6 +36,11 @@ android {
             storePassword = "android"
             keyAlias = "androiddebugkey"
             keyPassword = "android"
+            // Sign with every APK signature scheme so the build installs on
+            // older Android versions and strict third-party installers.
+            enableV1Signing = true
+            enableV2Signing = true
+            enableV3Signing = true
         }
     }
 

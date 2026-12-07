@@ -418,7 +418,10 @@ def pull_sync_deltas(
         query = query.filter(OutboxEvent.device_id != deviceId)
 
 
-    events = query.order_by(OutboxEvent.created_at.asc()).limit(100).all()
+    # Page size must match the client's SyncEngineService._pullPageSize; the
+    # client keeps pulling while a full page arrives. A small page made a
+    # backlog take one 8s sync tick per 100 events.
+    events = query.order_by(OutboxEvent.created_at.asc()).limit(300).all()
 
     print(f"[INCREMENTAL SYNC TRACE] device={deviceId} business_id={target_biz_id} cursor={cursor} events_found={len(events)}")
 

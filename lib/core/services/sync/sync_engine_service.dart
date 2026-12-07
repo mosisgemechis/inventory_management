@@ -71,6 +71,16 @@ class SyncEngineService {
   static const Duration _watchdogInterval = Duration(seconds: 30);
   static const Duration _staleTickThreshold = Duration(seconds: 150);
 
+  /// Smallest full page GET /sync/pull can return (older backends page at 100,
+  /// current ones at 300). A page at least this big means more may follow, so
+  /// the tick keeps pulling instead of waiting for the next 8s interval.
+  static const int _pullPageSize = 100;
+
+  /// A subscription refresh is one extra HTTP round trip. Running it every 8s
+  /// tick slowed every sync down for data that changes rarely.
+  static const Duration _subscriptionRefreshInterval = Duration(seconds: 60);
+  DateTime? _lastSubscriptionRefresh;
+
   /// Set when a reconnect or pending-event trigger fired while a tick was running.
   /// The next tick completion will re-trigger once to avoid losing the event.
   bool _reconnectPending = false;
@@ -387,7 +397,13 @@ class SyncEngineService {
 
   /// Initial sync: downloads products, categories, customers, suppliers, settings,
   /// users, branches from cloud into local Drift SQLite database.
-  Future<void> pullInitialData() async {
+  ///
+  /// This is a FULL dataset download and it used to run on every app start and
+  /// every sign-in, so it grew slower with the shop's history. It is now a
+  /// one-time seed per shop; later changes arrive through the incremental
+  /// `/sync/pull` cursor. Pass [force] for a deliberate full re-download
+  /// (fresh install, account switch or factory reset).
+  Future<void> pullInitialData({bool force = false}) async {
     final online = await _connection.checkBackendReachability();
     if (!online) return;
 
@@ -396,12 +412,30 @@ class SyncEngineService {
     final accessToken = await _identity.accessToken;
     if (baseUrl.trim().isEmpty) return;
 
+    final activeShopId = await _db.appSettingsDaoGet('active_shop_id') ?? '';
+    final seededKey = 'initial_sync_done_$activeShopId';
+    if (!force) {
+      final seeded = await _db.appSettingsDaoGet(seededKey);
+      if (seeded == 'true') {
+        debugPrint(
+            '[SYNC ENGINE] Initial pull skipped — already seeded for ${activeShopId.isEmpty ? 'this device' : activeShopId}');
+        return;
+      }
+    }
+
     final client =
         SyncApiClient(baseUrl: baseUrl.trim(), accessToken: accessToken);
 
     try {
       final resp = await client.getJson('/sync/initial');
       await _processInitialPayload(resp);
+      try {
+        await _db.into(_db.appSettings).insertOnConflictUpdate(
+              AppSettingsCompanion.insert(key: seededKey, value: 'true'),
+            );
+      } catch (seedErr) {
+        debugPrint('[SYNC ENGINE] Could not persist initial-sync marker: $seedErr');
+      }
       debugPrint('[SYNC ENGINE] Initial data sync completed successfully.');
     } catch (e) {
       debugPrint('[SYNC ENGINE] Initial data sync error: $e');
@@ -583,11 +617,18 @@ class SyncEngineService {
       await _pullDeltas(
           baseUrl: baseUrl, accessToken: accessToken, deviceId: deviceId);
 
-      // Keep plan/add-on/scheduled-change state fresh too.
-      try {
-        await subscriptionService.refresh();
-      } catch (e) {
-        debugPrint('[SYNC ENGINE] subscription refresh failed: $e');
+      // Keep plan/add-on/scheduled-change state fresh too (throttled: this is
+      // an extra round trip per tick and the plan changes rarely).
+      final nowForSub = DateTime.now();
+      final lastSub = _lastSubscriptionRefresh;
+      if (lastSub == null ||
+          nowForSub.difference(lastSub) >= _subscriptionRefreshInterval) {
+        _lastSubscriptionRefresh = nowForSub;
+        try {
+          await subscriptionService.refresh();
+        } catch (e) {
+          debugPrint('[SYNC ENGINE] subscription refresh failed: $e');
+        }
       }
 
       _setHealth(SyncHealth.idle);
@@ -624,13 +665,32 @@ class SyncEngineService {
   }) async {
     final client = SyncApiClient(baseUrl: baseUrl, accessToken: accessToken);
     final service = OutboxService(_db);
-    final batch = await service.getPendingEvents(limit: 50);
+    final pending = await service.getPendingEvents(limit: 50);
+
+    // One HTTP request carries the whole backlog (bounded by payload size so a
+    // couple of huge events cannot produce an oversized body). Sending one
+    // request per event made a 50-event queue take minutes on a slow mobile
+    // connection and left the app sitting on "Syncing".
+    // Stay under a 1 MB reverse-proxy body limit (nginx's default).
+    const maxBatchBytes = 900000;
+    final batch = <SyncOutboxData>[];
+    var batchBytes = 0;
+    for (final candidate in pending) {
+      final size = candidate.payloadJson?.length ?? 0;
+      if (batch.isNotEmpty && batchBytes + size > maxBatchBytes) break;
+      batch.add(candidate);
+      batchBytes += size;
+    }
 
     debugPrint('[OUTBOX DEBUG] pending event count=${batch.length}');
     if (batch.isEmpty) return;
 
     debugPrint(
-        '[SYNC ENGINE] Sequential outbox upload starting for ${batch.length} pending events.');
+        '[SYNC ENGINE] Batched outbox upload starting for ${batch.length} pending events.');
+
+    // The server processes the whole batch in one call; every row below reads
+    // its own result out of this single response.
+    Map<String, dynamic>? batchResponse;
 
     for (final row in batch) {
       if (_stopRequested || !_started || _authFailed) break;
@@ -642,34 +702,6 @@ class SyncEngineService {
 
       final envelope =
           row.payloadJson != null ? jsonDecode(row.payloadJson!) : {};
-      final singleEvent = {
-        'id': row.id,
-        // ── Pydantic SyncEventItem uses camelCase aliases ────────────────
-        'shopId': envelope['business_id'] ?? row.shopId,
-        'deviceId': envelope['device_id'] ?? row.deviceId,
-        'userId': envelope['user_id'] ?? row.userId,
-        'branchId': envelope['branch_id'] ?? row.branchId,
-        'eventType': row.operation,
-        'entityType': row.entityTable,
-        'entityId': row.recordId,
-        'createdAt': row.createdAt.toUtc().toIso8601String(),
-        // ── Keep snake_case duplicates so older server versions still work ─
-        'business_id': envelope['business_id'] ?? row.shopId,
-        'device_id': envelope['device_id'] ?? row.deviceId,
-        'user_id': envelope['user_id'] ?? row.userId,
-        'branch_id': envelope['branch_id'] ?? row.branchId,
-        'event_type': row.operation,
-        'entity_type': row.entityTable,
-        'entity_id': row.recordId,
-        'timestamp': row.createdAt.toUtc().toIso8601String(),
-        'payload': envelope,
-      };
-
-      final payload = {
-        'shopId': row.shopId,
-        'deviceId': deviceId,
-        'events': [singleEvent],
-      };
 
       await service.markUploading([row.id]);
       if (row.entityTable == 'users' || row.entityTable == 'user') {
@@ -698,11 +730,15 @@ class SyncEngineService {
           '[ACCOUNT SYNC] Uploading eventId=${row.id}, type=${row.operation}, targetId=${row.recordId}');
 
       try {
-        final resp = await client.postJson('/sync/events', payload);
+        batchResponse ??= await _postOutboxBatch(
+          client: client,
+          deviceId: deviceId,
+          rows: batch,
+        );
         _connection.reportSuccess();
+        final resp = batchResponse;
         debugPrint('[OUTBOX RESPONSE] event_id=${row.id}');
         debugPrint('[OUTBOX RESPONSE] status_code=200');
-        debugPrint('[OUTBOX RESPONSE] response=$resp');
 
         final syncedList =
             (resp['synced'] as List?)?.whereType<String>().toSet() ??
@@ -1023,6 +1059,64 @@ class SyncEngineService {
     }
   }
 
+  /// Builds the wire envelope for one outbox row.
+  Map<String, dynamic> _buildOutboxEvent(
+      SyncOutboxData row, Map<String, dynamic> envelope) {
+    return {
+      'id': row.id,
+      // ── Pydantic SyncEventItem uses camelCase aliases ────────────────
+      'shopId': envelope['business_id'] ?? row.shopId,
+      'deviceId': envelope['device_id'] ?? row.deviceId,
+      'userId': envelope['user_id'] ?? row.userId,
+      'branchId': envelope['branch_id'] ?? row.branchId,
+      'eventType': row.operation,
+      'entityType': row.entityTable,
+      'entityId': row.recordId,
+      'createdAt': row.createdAt.toUtc().toIso8601String(),
+      // ── Keep snake_case duplicates so older server versions still work ──
+      'business_id': envelope['business_id'] ?? row.shopId,
+      'device_id': envelope['device_id'] ?? row.deviceId,
+      'user_id': envelope['user_id'] ?? row.userId,
+      'branch_id': envelope['branch_id'] ?? row.branchId,
+      'event_type': row.operation,
+      'entity_type': row.entityTable,
+      'entity_id': row.recordId,
+      'timestamp': row.createdAt.toUtc().toIso8601String(),
+      'payload': envelope,
+    };
+  }
+
+  /// Uploads every row in [rows] with a single POST /sync/events request.
+  Future<Map<String, dynamic>> _postOutboxBatch({
+    required SyncApiClient client,
+    required String deviceId,
+    required List<SyncOutboxData> rows,
+  }) async {
+    final events = <Map<String, dynamic>>[];
+    for (final row in rows) {
+      var envelope = <String, dynamic>{};
+      if (row.payloadJson != null) {
+        try {
+          envelope = Map<String, dynamic>.from(jsonDecode(row.payloadJson!));
+        } catch (_) {}
+      }
+      events.add(_buildOutboxEvent(row, envelope));
+    }
+    debugPrint(
+        '[SYNC ENGINE] POST /sync/events with ${events.length} event(s) in one request');
+    // A batched write can legitimately take longer than a single event, so the
+    // request gets a longer budget than the default 20s.
+    return client.postJson(
+      '/sync/events',
+      {
+        'shopId': rows.first.shopId,
+        'deviceId': deviceId,
+        'events': events,
+      },
+      timeout: const Duration(seconds: 60),
+    );
+  }
+
   /// Replaces a local-only duplicate product ID with the server canonical ID.
   /// All local references move in the same Drift transaction so the next pull
   /// cannot recreate a ghost product or detach its pending sales/batches.
@@ -1197,6 +1291,8 @@ class SyncEngineService {
     /// How many times this pull has already retried after a token refresh.
     /// One retry is enough; a second 401 means the session is genuinely invalid.
     int retryAttempt = 0,
+    /// Page already fetched during this tick's catch-up loop.
+    int page = 0,
   }) async {
     final shopId = await _db.appSettingsDaoGet('active_shop_id') ?? '';
     if (shopId.isEmpty) return;
@@ -1213,6 +1309,7 @@ class SyncEngineService {
           'deviceId': deviceId,
           'cursor': cursor,
         },
+        timeout: const Duration(seconds: 45),
       );
 
       final newCursor = resp['cursor']?.toString();
@@ -1390,6 +1487,22 @@ class SyncEngineService {
         await _db.into(_db.appSettings).insertOnConflictUpdate(
               AppSettingsCompanion.insert(key: cursorKey, value: newCursor),
             );
+      }
+
+      // Catch up in a single tick: the server pages its deltas, so keep
+      // pulling while full pages arrive instead of waiting one tick per page
+      // (a device with a large backlog used to take minutes to catch up).
+      if (changes.length >= _pullPageSize &&
+          page < 9 &&
+          newCursor != null &&
+          newCursor.isNotEmpty &&
+          newCursor != cursor) {
+        await _pullDeltas(
+          baseUrl: baseUrl,
+          accessToken: accessToken,
+          deviceId: deviceId,
+          page: page + 1,
+        );
       }
     } on HttpException catch (e) {
       if (e.message.contains('401')) {
