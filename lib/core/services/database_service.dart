@@ -685,6 +685,8 @@ class DatabaseService {
       debtRemaining: Value((data['debtRemaining'] as num?)?.toDouble() ?? 0.0),
       refundedQuantity:
           Value((data['refundedQuantity'] as num?)?.toDouble() ?? 0.0),
+      disposedQuantity:
+          Value((data['disposedQuantity'] as num?)?.toDouble() ?? 0.0),
       batchId: Value(persistedBatchId),
       syncStatus: const Value('pendingUpload'),
       lastModified: Value(DateTime.now().toUtc()),
@@ -1119,6 +1121,7 @@ class DatabaseService {
       'amountPaid': row.amountPaid,
       'debtRemaining': row.debtRemaining,
       'refundedQuantity': row.refundedQuantity,
+      'disposedQuantity': row.disposedQuantity,
       'batchId': rawBatchId,
       'syncStatus': row.syncStatus,
       'remoteId': row.remoteId,
@@ -1934,6 +1937,9 @@ class DatabaseService {
             : const Value.absent(),
         refundedQuantity: data['refundedQuantity'] != null
             ? Value((data['refundedQuantity'] as num).toDouble())
+            : const Value.absent(),
+        disposedQuantity: data['disposedQuantity'] != null
+            ? Value((data['disposedQuantity'] as num).toDouble())
             : const Value.absent(),
         lastModified: Value(DateTime.now()),
         syncStatus: const Value('pendingUpload'),

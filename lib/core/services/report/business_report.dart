@@ -64,6 +64,31 @@ class ReportSale {
 }
 
 /// One point of the revenue trend (a day, or a week for long periods).
+/// One disposed-refund line: units that left the shelf for good.
+class ReportDisposal {
+  const ReportDisposal({
+    required this.timestamp,
+    required this.product,
+    required this.sku,
+    required this.unit,
+    required this.quantity,
+    required this.unitCost,
+    required this.loss,
+    required this.customer,
+  });
+
+  final DateTime? timestamp;
+  final String product;
+  final String sku;
+  final String unit;
+  final double quantity;
+  final double unitCost;
+
+  /// Cost of the written-off units (what the stock was worth).
+  final double loss;
+  final String customer;
+}
+
 class ReportDay {
   const ReportDay({
     required this.label,
@@ -175,6 +200,9 @@ class BusinessReport {
     required this.inventoryPurchases,
     required this.daily,
     required this.sales,
+    required this.disposals,
+    required this.disposedUnits,
+    required this.disposedLoss,
     required this.granularity,
     required this.topProducts,
     required this.leastProducts,
@@ -213,6 +241,13 @@ class BusinessReport {
 
   /// Refund-adjusted sale lines for the Sales Details worksheet.
   final List<ReportSale> sales;
+
+  /// Disposed (written-off) units, newest first. Never restocked.
+  final List<ReportDisposal> disposals;
+  final double disposedUnits;
+  final double disposedLoss;
+
+  bool get hasDisposals => disposals.isNotEmpty;
 
   /// "Daily" or "Weekly" — the interval actually plotted.
   final String granularity;
@@ -275,6 +310,9 @@ class BusinessReport {
     double revenue = 0;
     double profit = 0;
     double debt = 0;
+    double disposedUnits = 0;
+    double disposedLoss = 0;
+    final disposals = <ReportDisposal>[];
 
     for (final sale in sales) {
       final origQty = _num(sale['quantity']);
@@ -290,6 +328,31 @@ class BusinessReport {
 
       revenue += saleRevenue;
       profit += saleProfit;
+
+      // Disposed refunds are a stock loss: the units were sold, refunded and
+      // thrown away, so they never come back on the shelf.
+      final disposedQty = _num(sale['disposedQuantity'] ?? sale['disposed_quantity']);
+      if (disposedQty > 0.0001) {
+        final totalCost = math.max(0.0, grossRevenue - grossProfit);
+        final unitCost = origQty > 0
+            ? totalCost / origQty
+            : (netQty > 0 ? saleRevenue / netQty : 0.0);
+        final lineLoss = unitCost * disposedQty;
+        disposals.add(ReportDisposal(
+          timestamp: _dateTime(sale['timestamp']),
+          product: _text(sale['itemName'], 'Unknown product'),
+          sku: _text(sale['barcode'] ?? sale['sku'], ''),
+          unit: _text(
+              sale['unit'] ?? sale['unitType'] ?? sale['packageUnit'], ''),
+          quantity: disposedQty,
+          unitCost: unitCost,
+          loss: lineLoss,
+          customer:
+              _text(sale['customerName'] ?? sale['customer'], 'Walk-in customer'),
+        ));
+        disposedUnits += disposedQty;
+        disposedLoss += lineLoss;
+      }
 
       if (sale['isDebt'] == true) {
         debt += _num(sale['debtRemaining'] ?? sale['totalPrice']);
@@ -450,6 +513,14 @@ class BusinessReport {
       inventoryPurchases: purchaseValue,
       daily: daily,
       sales: saleLines,
+      disposals: disposals
+        ..sort((a, b) {
+          final at = a.timestamp?.millisecondsSinceEpoch ?? 0;
+          final bt = b.timestamp?.millisecondsSinceEpoch ?? 0;
+          return bt.compareTo(at);
+        }),
+      disposedUnits: disposedUnits,
+      disposedLoss: disposedLoss,
       granularity: _granularityOf(daily),
       topProducts: top,
       leastProducts: least,

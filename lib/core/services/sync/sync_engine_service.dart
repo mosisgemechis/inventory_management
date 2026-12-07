@@ -1395,19 +1395,16 @@ class SyncEngineService {
             ApiAuthClient(baseUrl: baseUrl, identityService: _identity);
         final newToken = await authClient.refreshToken();
         if (newToken != null && newToken.isNotEmpty) {
-          final retryClient =
-              SyncApiClient(baseUrl: baseUrl, accessToken: newToken);
-          final resp = await retryClient.getJson('/sync/pull', query: {
-            'shopId': shopId,
-            'deviceId': deviceId,
-            'cursor': cursor
-          });
-          final newCursor = resp['cursor']?.toString();
-          if (newCursor != null && newCursor.isNotEmpty) {
-            await _db.into(_db.appSettings).insertOnConflictUpdate(
-                  AppSettingsCompanion.insert(key: cursorKey, value: newCursor),
-                );
-          }
+          // Re-run the whole pull with the refreshed token. The retry used to
+          // read the response only to advance the cursor, so every change that
+          // arrived on that retry was skipped by this device forever.
+          debugPrint('[SYNC ENGINE] Pull retrying with refreshed token.');
+          await _pullDeltas(
+            baseUrl: baseUrl,
+            accessToken: newToken,
+            deviceId: deviceId,
+          );
+          return;
         } else {
           // Refresh also rejected: detect if the business itself was deleted/deactivated
           final errLower = e.message.toLowerCase();
@@ -2249,6 +2246,10 @@ class SyncEngineService {
                 (payload['refunded_quantity'] as num?)?.toDouble() ??
                 0.0;
         final localRefunded = localSale?.refundedQuantity ?? 0.0;
+        final remoteDisposed = (payload['disposedQuantity'] as num?)?.toDouble() ??
+            (payload['disposed_quantity'] as num?)?.toDouble() ??
+            0.0;
+        final localDisposed = localSale?.disposedQuantity ?? 0.0;
         // Allow remote to win if it has a higher refunded quantity (refund came from another device)
         // or if the local record is already synced (safe to overwrite with latest server state).
         if (localSale != null &&
@@ -2364,6 +2365,10 @@ class SyncEngineService {
               refundedQuantity: Value(remoteRefunded > localRefunded
                   ? remoteRefunded
                   : localRefunded),
+              // Disposed units are a running total too: keep the higher value.
+              disposedQuantity: Value(remoteDisposed > localDisposed
+                  ? remoteDisposed
+                  : localDisposed),
               batchId: persistedBatchId != null
                   ? Value(persistedBatchId)
                   : const Value.absent(),
@@ -2419,6 +2424,7 @@ class SyncEngineService {
                 saleGroupId: Value(payload['saleGroupId']?.toString() ??
                     payload['sale_group_id']?.toString()),
                 refundedQuantity: Value(remoteRefunded),
+                disposedQuantity: Value(remoteDisposed),
                 batchId: Value(persistedBatchId),
                 syncStatus: const Value('synced'),
                 lastModified: Value(DateTime.now().toUtc()),

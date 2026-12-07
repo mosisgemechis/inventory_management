@@ -142,6 +142,8 @@ class SaleModel(Base):
     # False when the last refund was disposed / damaged: the money moves but the
     # units never go back on the shelf. Devices need this to stay consistent.
     return_to_inventory = Column(Boolean, default=True, nullable=False)
+    # Units from disposed refunds: a stock loss, reported separately.
+    disposed_quantity = Column(Float, default=0.0)
     batch_id = Column(String(64), nullable=True)
 
     version = Column(Integer, default=1, nullable=False)

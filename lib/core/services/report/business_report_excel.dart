@@ -534,6 +534,71 @@ Uint8List buildBusinessReportExcel(BusinessReport report) {
         base(fontSize: 9));
   }
 
+  // ── Disposed products (stock loss) — same sheet, clearly separated ────────
+  final red = ExcelColor.fromHexString('FFB91C1C');
+  String two(int n) => n.toString().padLeft(2, '0');
+
+  var dRow = math.max(s4row + 2, 3);
+  putText(s4, dRow, 0, 'DISPOSED PRODUCTS — STOCK LOSS (never restocked)',
+      base(bold: true, fontSize: 11, color: _white, fill: red, wrap: true));
+  for (var c = 1; c <= 7; c++) {
+    put(s4, dRow, c, null, base(fill: red));
+  }
+  s4.merge(
+    CellIndex.indexByColumnRow(columnIndex: 0, rowIndex: dRow),
+    CellIndex.indexByColumnRow(columnIndex: 7, rowIndex: dRow),
+  );
+  dRow++;
+
+  const disposalHeaders = [
+    'Disposal Date',
+    'Product',
+    'SKU',
+    'Units Disposed',
+    'Unit Cost',
+    'Loss Value',
+    'Customer',
+    'Reason',
+  ];
+  for (var c = 0; c < disposalHeaders.length; c++) {
+    putText(s4, dRow, c, disposalHeaders[c], base(bold: true, fill: _panel));
+  }
+  dRow++;
+
+  for (final d in report.disposals) {
+    final stamp = d.timestamp;
+    putText(
+        s4,
+        dRow,
+        0,
+        stamp == null
+            ? '—'
+            : '${stamp.year}-${two(stamp.month)}-${two(stamp.day)}',
+        base());
+    putText(s4, dRow, 1, d.product, base());
+    putText(s4, dRow, 2, d.sku.isEmpty ? '—' : d.sku, base());
+    putNum(s4, dRow, 3, d.quantity,
+        base(align: HorizontalAlign.Right, format: integer));
+    putNum(s4, dRow, 4, d.unitCost,
+        base(align: HorizontalAlign.Right, format: money));
+    putNum(s4, dRow, 5, d.loss,
+        base(align: HorizontalAlign.Right, format: money));
+    putText(s4, dRow, 6, d.customer, base());
+    putText(s4, dRow, 7, 'Refunded and disposed', base());
+    dRow++;
+  }
+  if (report.disposals.isEmpty) {
+    putText(s4, dRow, 0, 'No products were disposed in this period.',
+        base(fontSize: 9));
+    dRow++;
+  }
+
+  putText(s4, dRow, 0, 'Total', base(bold: true, fill: _panel));
+  putNum(s4, dRow, 3, report.disposedUnits,
+      base(bold: true, fill: _panel, align: HorizontalAlign.Right, format: integer));
+  putNum(s4, dRow, 5, report.disposedLoss,
+      base(bold: true, fill: _panel, align: HorizontalAlign.Right, format: money));
+
   final alertWidths = [16, 30, 18, 14, 14, 13, 20, 32];
   for (var c = 0; c < alertWidths.length; c++) {
     s4.setColumnWidth(c, alertWidths[c].toDouble());

@@ -9,7 +9,7 @@
 ; Output: dist\GM-Inventory-Setup.exe
 
 #define MyAppName "GM Inventory"
-#define MyAppVersion "1.1.1"
+#define MyAppVersion "1.1.2"
 #define MyAppPublisher "GM Software"
 #define MyAppExeName "inventory_manager.exe"
 #define MyAppId "{{7C1B3E52-5A4F-4A9E-9F7B-2F0D6C3A8B41}"

@@ -442,7 +442,10 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
       if (ts == null || ts.isBefore(_startDate) || ts.isAfter(_endDate))
         continue;
       final name = m['itemName'] ?? 'Unknown';
-      final qty = (m['quantity'] ?? 0.0);
+      // Refunded and disposed units are not sales: count net quantity only.
+      final qty = ((m['quantity'] as num?)?.toDouble() ?? 0.0) -
+          ((m['refundedQuantity'] as num?)?.toDouble() ?? 0.0);
+      if (qty <= 0) continue;
       stats[name] = (stats[name] ?? 0) + qty;
     }
 

@@ -64,6 +64,9 @@ class Sales extends SyncableTable {
   RealColumn get debtRemaining => real().withDefault(const Constant(0.0))();
   TextColumn get saleGroupId => text().nullable()();
   RealColumn get refundedQuantity => real().withDefault(const Constant(0.0))();
+  /// Units whose refund was disposed (damaged / expired / unsellable).
+  /// They never return to the shelf and count as a stock loss in reports.
+  RealColumn get disposedQuantity => real().withDefault(const Constant(0.0))();
   /// Stores the primary batch ID deducted during this sale line.
   /// Used at refund time to restore stock to the exact original batch (FEFO/FIFO integrity).
   TextColumn get batchId => text().nullable()();
@@ -494,7 +497,7 @@ class AppDatabase extends _$AppDatabase {
   /// Bump this together with a new `if (from < N)` block in [migration].
   /// A snapshot of the database is taken automatically before an older file
   /// is upgraded, so a failed migration never destroys local data.
-  static const int currentSchemaVersion = 31;
+  static const int currentSchemaVersion = 32;
 
   @override
   int get schemaVersion => currentSchemaVersion;
@@ -503,6 +506,10 @@ class AppDatabase extends _$AppDatabase {
   MigrationStrategy get migration => MigrationStrategy(
     onCreate: (m) => m.createAll(),
     onUpgrade: (m, from, to) async {
+       if (from < 32) {
+         // Disposed-refund quantity: refunds that never return to the shelf.
+         try { await m.addColumn(sales, sales.disposedQuantity); } catch (_) {}
+       }
        if (from < 8) {
          try { await m.addColumn(users, users.isActive); } catch (_) {}
        }

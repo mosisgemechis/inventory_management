@@ -82,6 +82,8 @@ def _run_migrations():
             ("subscriptions", "pending_price", "FLOAT"),
             # Refund disposition: keeps disposed refunds from restocking other devices.
             ("sales", "return_to_inventory", "BOOLEAN DEFAULT 1"),
+            # Disposed units per sale, reported as a stock loss.
+            ("sales", "disposed_quantity", "FLOAT DEFAULT 0"),
         ]
         for table, col, col_type in migrations:
             try:

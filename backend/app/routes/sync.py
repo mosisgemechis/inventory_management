@@ -358,6 +358,7 @@ def _authoritative_sale_payload(db: Session, ev: OutboxEvent, payload: dict) -> 
             "debtRemaining": sale.debt_remaining,
             "refundedQuantity": sale.refunded_quantity,
             "returnToInventory": bool(sale.return_to_inventory),
+            "disposedQuantity": sale.disposed_quantity or 0.0,
             "timestamp": sale.timestamp.isoformat() if sale.timestamp else None,
         }
     )

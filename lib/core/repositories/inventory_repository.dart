@@ -1055,6 +1055,7 @@ class InventoryRepository {
         saleData['branchId']?.toString() ?? user.branchId ?? 'main';
     final saleQty = (saleData['quantity'] ?? 0.0).toDouble();
     final prevRefunded = (saleData['refundedQuantity'] ?? 0.0).toDouble();
+    final prevDisposed = (saleData['disposedQuantity'] ?? 0.0).toDouble();
     final itemId = saleData['itemId']?.toString() ?? '';
     final itemName = saleData['itemName']?.toString() ?? '';
     final rawBatchId = saleData['batchId']?.toString();
@@ -1083,6 +1084,9 @@ class InventoryRepository {
         // The disposition travels with the refund so the server never restocks
         // an item the user marked as disposed/damaged (financial refund only).
         'returnToInventory': returnToInventory,
+        // Disposed units are a stock loss: recorded so reports can show what
+        // was written off, while the stock itself is left untouched.
+        if (!returnToInventory) 'disposedQuantity': prevDisposed + refundQty,
       });
 
       // ── Step 2: Stock restoration (restores directly to original batch allocations) ─

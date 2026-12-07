@@ -1375,6 +1375,14 @@ class $SalesTable extends Sales with TableInfo<$SalesTable, Sale> {
       type: DriftSqlType.double,
       requiredDuringInsert: false,
       defaultValue: const Constant(0.0));
+  static const VerificationMeta _disposedQuantityMeta =
+      const VerificationMeta('disposedQuantity');
+  @override
+  late final GeneratedColumn<double> disposedQuantity = GeneratedColumn<double>(
+      'disposed_quantity', aliasedName, false,
+      type: DriftSqlType.double,
+      requiredDuringInsert: false,
+      defaultValue: const Constant(0.0));
   static const VerificationMeta _batchIdMeta =
       const VerificationMeta('batchId');
   @override
@@ -1404,6 +1412,7 @@ class $SalesTable extends Sales with TableInfo<$SalesTable, Sale> {
         debtRemaining,
         saleGroupId,
         refundedQuantity,
+        disposedQuantity,
         batchId
       ];
   @override
@@ -1537,6 +1546,12 @@ class $SalesTable extends Sales with TableInfo<$SalesTable, Sale> {
           refundedQuantity.isAcceptableOrUnknown(
               data['refunded_quantity']!, _refundedQuantityMeta));
     }
+    if (data.containsKey('disposed_quantity')) {
+      context.handle(
+          _disposedQuantityMeta,
+          disposedQuantity.isAcceptableOrUnknown(
+              data['disposed_quantity']!, _disposedQuantityMeta));
+    }
     if (data.containsKey('batch_id')) {
       context.handle(_batchIdMeta,
           batchId.isAcceptableOrUnknown(data['batch_id']!, _batchIdMeta));
@@ -1592,6 +1607,8 @@ class $SalesTable extends Sales with TableInfo<$SalesTable, Sale> {
           .read(DriftSqlType.string, data['${effectivePrefix}sale_group_id']),
       refundedQuantity: attachedDatabase.typeMapping.read(
           DriftSqlType.double, data['${effectivePrefix}refunded_quantity'])!,
+      disposedQuantity: attachedDatabase.typeMapping.read(
+          DriftSqlType.double, data['${effectivePrefix}disposed_quantity'])!,
       batchId: attachedDatabase.typeMapping
           .read(DriftSqlType.string, data['${effectivePrefix}batch_id']),
     );
@@ -1626,6 +1643,10 @@ class Sale extends DataClass implements Insertable<Sale> {
   final String? saleGroupId;
   final double refundedQuantity;
 
+  /// Units whose refund was disposed (damaged / expired / unsellable).
+  /// They never return to the shelf and count as a stock loss in reports.
+  final double disposedQuantity;
+
   /// Stores the primary batch ID deducted during this sale line.
   /// Used at refund time to restore stock to the exact original batch (FEFO/FIFO integrity).
   final String? batchId;
@@ -1651,6 +1672,7 @@ class Sale extends DataClass implements Insertable<Sale> {
       required this.debtRemaining,
       this.saleGroupId,
       required this.refundedQuantity,
+      required this.disposedQuantity,
       this.batchId});
   @override
   Map<String, Expression> toColumns(bool nullToAbsent) {
@@ -1682,6 +1704,7 @@ class Sale extends DataClass implements Insertable<Sale> {
       map['sale_group_id'] = Variable<String>(saleGroupId);
     }
     map['refunded_quantity'] = Variable<double>(refundedQuantity);
+    map['disposed_quantity'] = Variable<double>(disposedQuantity);
     if (!nullToAbsent || batchId != null) {
       map['batch_id'] = Variable<String>(batchId);
     }
@@ -1717,6 +1740,7 @@ class Sale extends DataClass implements Insertable<Sale> {
           ? const Value.absent()
           : Value(saleGroupId),
       refundedQuantity: Value(refundedQuantity),
+      disposedQuantity: Value(disposedQuantity),
       batchId: batchId == null && nullToAbsent
           ? const Value.absent()
           : Value(batchId),
@@ -1748,6 +1772,7 @@ class Sale extends DataClass implements Insertable<Sale> {
       debtRemaining: serializer.fromJson<double>(json['debtRemaining']),
       saleGroupId: serializer.fromJson<String?>(json['saleGroupId']),
       refundedQuantity: serializer.fromJson<double>(json['refundedQuantity']),
+      disposedQuantity: serializer.fromJson<double>(json['disposedQuantity']),
       batchId: serializer.fromJson<String?>(json['batchId']),
     );
   }
@@ -1776,6 +1801,7 @@ class Sale extends DataClass implements Insertable<Sale> {
       'debtRemaining': serializer.toJson<double>(debtRemaining),
       'saleGroupId': serializer.toJson<String?>(saleGroupId),
       'refundedQuantity': serializer.toJson<double>(refundedQuantity),
+      'disposedQuantity': serializer.toJson<double>(disposedQuantity),
       'batchId': serializer.toJson<String?>(batchId),
     };
   }
@@ -1802,6 +1828,7 @@ class Sale extends DataClass implements Insertable<Sale> {
           double? debtRemaining,
           Value<String?> saleGroupId = const Value.absent(),
           double? refundedQuantity,
+          double? disposedQuantity,
           Value<String?> batchId = const Value.absent()}) =>
       Sale(
         syncStatus: syncStatus ?? this.syncStatus,
@@ -1826,6 +1853,7 @@ class Sale extends DataClass implements Insertable<Sale> {
         debtRemaining: debtRemaining ?? this.debtRemaining,
         saleGroupId: saleGroupId.present ? saleGroupId.value : this.saleGroupId,
         refundedQuantity: refundedQuantity ?? this.refundedQuantity,
+        disposedQuantity: disposedQuantity ?? this.disposedQuantity,
         batchId: batchId.present ? batchId.value : this.batchId,
       );
   Sale copyWithCompanion(SalesCompanion data) {
@@ -1863,6 +1891,9 @@ class Sale extends DataClass implements Insertable<Sale> {
       refundedQuantity: data.refundedQuantity.present
           ? data.refundedQuantity.value
           : this.refundedQuantity,
+      disposedQuantity: data.disposedQuantity.present
+          ? data.disposedQuantity.value
+          : this.disposedQuantity,
       batchId: data.batchId.present ? data.batchId.value : this.batchId,
     );
   }
@@ -1891,6 +1922,7 @@ class Sale extends DataClass implements Insertable<Sale> {
           ..write('debtRemaining: $debtRemaining, ')
           ..write('saleGroupId: $saleGroupId, ')
           ..write('refundedQuantity: $refundedQuantity, ')
+          ..write('disposedQuantity: $disposedQuantity, ')
           ..write('batchId: $batchId')
           ..write(')'))
         .toString();
@@ -1919,6 +1951,7 @@ class Sale extends DataClass implements Insertable<Sale> {
         debtRemaining,
         saleGroupId,
         refundedQuantity,
+        disposedQuantity,
         batchId
       ]);
   @override
@@ -1946,6 +1979,7 @@ class Sale extends DataClass implements Insertable<Sale> {
           other.debtRemaining == this.debtRemaining &&
           other.saleGroupId == this.saleGroupId &&
           other.refundedQuantity == this.refundedQuantity &&
+          other.disposedQuantity == this.disposedQuantity &&
           other.batchId == this.batchId);
 }
 
@@ -1971,6 +2005,7 @@ class SalesCompanion extends UpdateCompanion<Sale> {
   final Value<double> debtRemaining;
   final Value<String?> saleGroupId;
   final Value<double> refundedQuantity;
+  final Value<double> disposedQuantity;
   final Value<String?> batchId;
   final Value<int> rowid;
   const SalesCompanion({
@@ -1995,6 +2030,7 @@ class SalesCompanion extends UpdateCompanion<Sale> {
     this.debtRemaining = const Value.absent(),
     this.saleGroupId = const Value.absent(),
     this.refundedQuantity = const Value.absent(),
+    this.disposedQuantity = const Value.absent(),
     this.batchId = const Value.absent(),
     this.rowid = const Value.absent(),
   });
@@ -2020,6 +2056,7 @@ class SalesCompanion extends UpdateCompanion<Sale> {
     this.debtRemaining = const Value.absent(),
     this.saleGroupId = const Value.absent(),
     this.refundedQuantity = const Value.absent(),
+    this.disposedQuantity = const Value.absent(),
     this.batchId = const Value.absent(),
     this.rowid = const Value.absent(),
   })  : id = Value(id),
@@ -2055,6 +2092,7 @@ class SalesCompanion extends UpdateCompanion<Sale> {
     Expression<double>? debtRemaining,
     Expression<String>? saleGroupId,
     Expression<double>? refundedQuantity,
+    Expression<double>? disposedQuantity,
     Expression<String>? batchId,
     Expression<int>? rowid,
   }) {
@@ -2080,6 +2118,7 @@ class SalesCompanion extends UpdateCompanion<Sale> {
       if (debtRemaining != null) 'debt_remaining': debtRemaining,
       if (saleGroupId != null) 'sale_group_id': saleGroupId,
       if (refundedQuantity != null) 'refunded_quantity': refundedQuantity,
+      if (disposedQuantity != null) 'disposed_quantity': disposedQuantity,
       if (batchId != null) 'batch_id': batchId,
       if (rowid != null) 'rowid': rowid,
     });
@@ -2107,6 +2146,7 @@ class SalesCompanion extends UpdateCompanion<Sale> {
       Value<double>? debtRemaining,
       Value<String?>? saleGroupId,
       Value<double>? refundedQuantity,
+      Value<double>? disposedQuantity,
       Value<String?>? batchId,
       Value<int>? rowid}) {
     return SalesCompanion(
@@ -2131,6 +2171,7 @@ class SalesCompanion extends UpdateCompanion<Sale> {
       debtRemaining: debtRemaining ?? this.debtRemaining,
       saleGroupId: saleGroupId ?? this.saleGroupId,
       refundedQuantity: refundedQuantity ?? this.refundedQuantity,
+      disposedQuantity: disposedQuantity ?? this.disposedQuantity,
       batchId: batchId ?? this.batchId,
       rowid: rowid ?? this.rowid,
     );
@@ -2202,6 +2243,9 @@ class SalesCompanion extends UpdateCompanion<Sale> {
     if (refundedQuantity.present) {
       map['refunded_quantity'] = Variable<double>(refundedQuantity.value);
     }
+    if (disposedQuantity.present) {
+      map['disposed_quantity'] = Variable<double>(disposedQuantity.value);
+    }
     if (batchId.present) {
       map['batch_id'] = Variable<String>(batchId.value);
     }
@@ -2235,6 +2279,7 @@ class SalesCompanion extends UpdateCompanion<Sale> {
           ..write('debtRemaining: $debtRemaining, ')
           ..write('saleGroupId: $saleGroupId, ')
           ..write('refundedQuantity: $refundedQuantity, ')
+          ..write('disposedQuantity: $disposedQuantity, ')
           ..write('batchId: $batchId, ')
           ..write('rowid: $rowid')
           ..write(')'))
@@ -10011,6 +10056,7 @@ typedef $$SalesTableCreateCompanionBuilder = SalesCompanion Function({
   Value<double> debtRemaining,
   Value<String?> saleGroupId,
   Value<double> refundedQuantity,
+  Value<double> disposedQuantity,
   Value<String?> batchId,
   Value<int> rowid,
 });
@@ -10036,6 +10082,7 @@ typedef $$SalesTableUpdateCompanionBuilder = SalesCompanion Function({
   Value<double> debtRemaining,
   Value<String?> saleGroupId,
   Value<double> refundedQuantity,
+  Value<double> disposedQuantity,
   Value<String?> batchId,
   Value<int> rowid,
 });
@@ -10110,6 +10157,10 @@ class $$SalesTableFilterComposer extends Composer<_$AppDatabase, $SalesTable> {
 
   ColumnFilters<double> get refundedQuantity => $composableBuilder(
       column: $table.refundedQuantity,
+      builder: (column) => ColumnFilters(column));
+
+  ColumnFilters<double> get disposedQuantity => $composableBuilder(
+      column: $table.disposedQuantity,
       builder: (column) => ColumnFilters(column));
 
   ColumnFilters<String> get batchId => $composableBuilder(
@@ -10192,6 +10243,10 @@ class $$SalesTableOrderingComposer
       column: $table.refundedQuantity,
       builder: (column) => ColumnOrderings(column));
 
+  ColumnOrderings<double> get disposedQuantity => $composableBuilder(
+      column: $table.disposedQuantity,
+      builder: (column) => ColumnOrderings(column));
+
   ColumnOrderings<String> get batchId => $composableBuilder(
       column: $table.batchId, builder: (column) => ColumnOrderings(column));
 }
@@ -10268,6 +10323,9 @@ class $$SalesTableAnnotationComposer
   GeneratedColumn<double> get refundedQuantity => $composableBuilder(
       column: $table.refundedQuantity, builder: (column) => column);
 
+  GeneratedColumn<double> get disposedQuantity => $composableBuilder(
+      column: $table.disposedQuantity, builder: (column) => column);
+
   GeneratedColumn<String> get batchId =>
       $composableBuilder(column: $table.batchId, builder: (column) => column);
 }
@@ -10316,6 +10374,7 @@ class $$SalesTableTableManager extends RootTableManager<
             Value<double> debtRemaining = const Value.absent(),
             Value<String?> saleGroupId = const Value.absent(),
             Value<double> refundedQuantity = const Value.absent(),
+            Value<double> disposedQuantity = const Value.absent(),
             Value<String?> batchId = const Value.absent(),
             Value<int> rowid = const Value.absent(),
           }) =>
@@ -10341,6 +10400,7 @@ class $$SalesTableTableManager extends RootTableManager<
             debtRemaining: debtRemaining,
             saleGroupId: saleGroupId,
             refundedQuantity: refundedQuantity,
+            disposedQuantity: disposedQuantity,
             batchId: batchId,
             rowid: rowid,
           ),
@@ -10366,6 +10426,7 @@ class $$SalesTableTableManager extends RootTableManager<
             Value<double> debtRemaining = const Value.absent(),
             Value<String?> saleGroupId = const Value.absent(),
             Value<double> refundedQuantity = const Value.absent(),
+            Value<double> disposedQuantity = const Value.absent(),
             Value<String?> batchId = const Value.absent(),
             Value<int> rowid = const Value.absent(),
           }) =>
@@ -10391,6 +10452,7 @@ class $$SalesTableTableManager extends RootTableManager<
             debtRemaining: debtRemaining,
             saleGroupId: saleGroupId,
             refundedQuantity: refundedQuantity,
+            disposedQuantity: disposedQuantity,
             batchId: batchId,
             rowid: rowid,
           ),

@@ -2244,7 +2244,11 @@ def _apply_entity_mutation(
                     sale.updated_at = now
 
                     if not returns_to_stock:
-                        print(f"[REFUND SYNC] Disposed refund of {allowed_refund} for sale {sale.id}: stock left untouched.")
+                        # Disposed: the units left the shelf at sale time and never
+                        # come back. Count them as a stock loss so reports can show
+                        # what was thrown away and its value.
+                        sale.disposed_quantity = (sale.disposed_quantity or 0.0) + allowed_refund
+                        print(f"[REFUND SYNC] Disposed refund of {allowed_refund} for sale {sale.id}: stock left untouched, loss recorded.")
                         return
 
                     # 1. Restore product stock additively
@@ -2389,6 +2393,8 @@ def _apply_entity_mutation(
 
                 refunded_quantity=float(payload.get("refundedQuantity") or payload.get("refunded_quantity") or 0.0),
 
+                disposed_quantity=float(payload.get("disposedQuantity") or payload.get("disposed_quantity") or 0.0),
+
                 return_to_inventory=str(payload.get("disposition") or "").lower() not in (
                     "disposed", "damaged", "discarded", "scrapped"
                 ) and payload.get("returnToInventory", payload.get("return_to_inventory", True)) is not False,
@@ -2442,6 +2448,9 @@ def _apply_entity_mutation(
             if "isDebt" in payload or "is_debt" in payload: sale.is_debt = bool(payload.get("isDebt") or payload.get("is_debt"))
 
             if "refundedQuantity" in payload or "refunded_quantity" in payload: sale.refunded_quantity = float(payload.get("refundedQuantity") or payload.get("refunded_quantity") or 0.0)
+
+            if "disposedQuantity" in payload or "disposed_quantity" in payload:
+                sale.disposed_quantity = float(payload.get("disposedQuantity") or payload.get("disposed_quantity") or 0.0)
 
             if (
                 "returnToInventory" in payload

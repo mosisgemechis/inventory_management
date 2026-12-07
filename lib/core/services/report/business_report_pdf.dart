@@ -834,11 +834,80 @@ Future<Uint8List> buildBusinessReportPdf(
       ],
     ),
 
-    // 6 — Report information, kept with the closing statement.
+    // 6 — Disposed products: stock written off, never restocked.
     pw.Column(
       crossAxisAlignment: pw.CrossAxisAlignment.stretch,
       children: [
-        sectionTitle('6', 'Report Information'),
+        sectionTitle('6', 'Disposed Products (Stock Loss)'),
+        if (!report.hasDisposals)
+          pw.Text(
+            'No products were disposed in this period.',
+            style: pw.TextStyle(font: italic, fontSize: 7.5, color: _muted),
+          )
+        else ...[
+          pw.Text(
+            'Units refunded and thrown away (damaged, expired or unsellable). '
+            'They never return to stock, so the value shown is a loss.',
+            style: const pw.TextStyle(fontSize: 6.5, color: _muted),
+          ),
+          pw.SizedBox(height: 3),
+          dataTable(
+            headers: const [
+              'Date',
+              'Product',
+              'Units',
+              'Unit cost',
+              'Loss',
+              'Customer',
+            ],
+            rows: report.disposals
+                .take(15)
+                .map((d) => [
+                      d.timestamp == null
+                          ? '-'
+                          : DateFormat('dd MMM yyyy').format(d.timestamp!),
+                      safe(d.product),
+                      qty(d.quantity),
+                      amount(d.unitCost),
+                      amount(d.loss),
+                      safe(d.customer),
+                    ])
+                .toList(),
+            alignments: {
+              0: pw.Alignment.centerLeft,
+              1: pw.Alignment.centerLeft,
+              2: pw.Alignment.centerRight,
+              3: pw.Alignment.centerRight,
+              4: pw.Alignment.centerRight,
+              5: pw.Alignment.centerLeft,
+            },
+            headerColor: _red,
+          ),
+          pw.SizedBox(height: 3),
+          pw.Text(
+            'Total disposed: ${qty(report.disposedUnits)} units - loss '
+            '${amount(report.disposedLoss)}',
+            style: pw.TextStyle(font: bold, fontSize: 7, color: _red),
+          ),
+          if (report.disposals.length > 15)
+            pw.Padding(
+              padding: const pw.EdgeInsets.only(top: 3),
+              child: pw.Text(
+                'Showing 15 of ${report.disposals.length} disposed lines. '
+                'The Excel workbook lists all of them.',
+                style:
+                    pw.TextStyle(font: italic, fontSize: 6.3, color: _muted),
+              ),
+            ),
+        ],
+      ],
+    ),
+
+    // 7 — Report information, kept with the closing statement.
+    pw.Column(
+      crossAxisAlignment: pw.CrossAxisAlignment.stretch,
+      children: [
+        sectionTitle('7', 'Report Information'),
         pw.Container(
           padding: const pw.EdgeInsets.all(10),
           decoration: pw.BoxDecoration(
