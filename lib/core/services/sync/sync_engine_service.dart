@@ -1194,6 +1194,9 @@ class SyncEngineService {
     required String baseUrl,
     required String? accessToken,
     required String deviceId,
+    /// How many times this pull has already retried after a token refresh.
+    /// One retry is enough; a second 401 means the session is genuinely invalid.
+    int retryAttempt = 0,
   }) async {
     final shopId = await _db.appSettingsDaoGet('active_shop_id') ?? '';
     if (shopId.isEmpty) return;
@@ -1394,7 +1397,7 @@ class SyncEngineService {
         final authClient =
             ApiAuthClient(baseUrl: baseUrl, identityService: _identity);
         final newToken = await authClient.refreshToken();
-        if (newToken != null && newToken.isNotEmpty) {
+        if (newToken != null && newToken.isNotEmpty && retryAttempt < 1) {
           // Re-run the whole pull with the refreshed token. The retry used to
           // read the response only to advance the cursor, so every change that
           // arrived on that retry was skipped by this device forever.
@@ -1403,6 +1406,7 @@ class SyncEngineService {
             baseUrl: baseUrl,
             accessToken: newToken,
             deviceId: deviceId,
+            retryAttempt: retryAttempt + 1,
           );
           return;
         } else {
