@@ -20,6 +20,7 @@ class ReportingService {
       final prof_total = (m['profit'] ?? 0.0).toDouble();
       final originalQty = (m['quantity'] ?? 0.0).toDouble();
       final refundedQty = (m['refundedQuantity'] ?? 0.0).toDouble();
+      final disposedQty = (m['disposedQuantity'] ?? m['disposed_quantity'] ?? 0.0).toDouble();
 
       double rev = rev_total;
       double prof = prof_total;
@@ -28,8 +29,10 @@ class ReportingService {
       if (refundedQty > 0 && originalQty > 0) {
         final unitPrice = rev_total / originalQty;
         final unitProf = prof_total / originalQty;
+        final unitCost = originalQty > 0 ? (rev_total - prof_total) / originalQty : 0.0;
         rev -= (unitPrice * refundedQty);
         prof -= (unitProf * refundedQty);
+        prof -= (unitCost * disposedQty);
       }
 
       totalRev += rev;
@@ -121,6 +124,7 @@ Map<String, dynamic> _calculateExcelData(Map<String, dynamic> input) {
     final prof_total = (m['profit'] ?? 0.0).toDouble();
     final originalQty = (m['quantity'] ?? 0.0).toDouble();
     final refundedQty = (m['refundedQuantity'] ?? 0.0).toDouble();
+    final disposedQty = (m['disposedQuantity'] ?? m['disposed_quantity'] ?? 0.0).toDouble();
 
     double rev = rev_total;
     double prof = prof_total;
@@ -129,8 +133,10 @@ Map<String, dynamic> _calculateExcelData(Map<String, dynamic> input) {
     if (refundedQty > 0 && originalQty > 0) {
       final unitPrice = rev_total / originalQty;
       final unitProf = prof_total / originalQty;
+      final unitCost = originalQty > 0 ? (rev_total - prof_total) / originalQty : 0.0;
       rev -= (unitPrice * refundedQty);
       prof -= (unitProf * refundedQty);
+      prof -= (unitCost * disposedQty);
     }
 
     final name = m['itemName'] ?? 'Unknown';

@@ -97,6 +97,9 @@ abstract final class SupportContacts {
   /// Public web page for support, if the operator publishes one.
   static String? get supportUrl => _read('SUPPORT_URL');
 
+  /// Optional phone number for support.
+  static String? get phone => _read('SUPPORT_PHONE');
+
   static bool get isConfigured => email != null;
 }
 

@@ -696,7 +696,6 @@ class GuideController extends ChangeNotifier {
 
   /// Guidance is part of the application, not a user preference.
   bool get autoGuidanceEnabled => true;
-  bool get learningModeActive => true;
   bool get autoGuidanceOn => true;
 
   bool get tourActive => tour != null;

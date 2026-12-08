@@ -338,6 +338,8 @@ class BusinessReport {
             ? totalCost / origQty
             : (netQty > 0 ? saleRevenue / netQty : 0.0);
         final lineLoss = unitCost * disposedQty;
+        // The disposal loss is a real cost: take it out of profit.
+        profit -= lineLoss;
         disposals.add(ReportDisposal(
           timestamp: _dateTime(sale['timestamp']),
           product: _text(sale['itemName'], 'Unknown product'),

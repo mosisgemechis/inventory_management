@@ -290,14 +290,28 @@ class _AccountPanelContent extends StatelessWidget {
                 label: "Log Out",
                 color: Colors.redAccent,
                 onTap: () async {
-                  if (GuideController.instance.learningModeActive) {
-                    GuideController.instance
-                        .explainAction('tour.account.logout');
-                    return;
-                  }
                   Navigator.pop(context);
-                  await Provider.of<AuthService>(context, listen: false)
-                      .signOut();
+                  final confirmed = await showDialog<bool>(
+                    context: context,
+                    builder: (c) => AlertDialog(
+                      title: const Text('Log out?'),
+                      content: const Text(
+                          'Are you sure you want to log out of your account?'),
+                      actions: [
+                        TextButton(
+                            onPressed: () => Navigator.pop(c, false),
+                            child: const Text('Cancel')),
+                        ElevatedButton(
+                          onPressed: () => Navigator.pop(c, true),
+                          child: const Text('Log Out'),
+                        ),
+                      ],
+                    ),
+                  );
+                  if (confirmed == true) {
+                    await Provider.of<AuthService>(context, listen: false)
+                        .signOut();
+                  }
                 },
               ),
               const SizedBox(height: 8),

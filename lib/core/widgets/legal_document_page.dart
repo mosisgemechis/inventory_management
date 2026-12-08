@@ -245,6 +245,7 @@ Future<void> showSupportDialog(BuildContext context) {
       final email = SupportContacts.email;
       final privacy = SupportContacts.privacyEmail;
       final url = SupportContacts.supportUrl;
+      final phone = SupportContacts.phone;
 
       return AlertDialog(
         title: const Row(
@@ -289,6 +290,15 @@ Future<void> showSupportDialog(BuildContext context) {
                     ),
                   ),
                 ),
+              if (phone != null) ...[
+                const SizedBox(height: 8),
+                _ContactRow(
+                  icon: Icons.phone_outlined,
+                  label: 'Phone support',
+                  value: phone,
+                  onCopy: () => _copy(ctx, phone),
+                ),
+              ],
               if (privacy != null && privacy != email) ...[
                 const SizedBox(height: 8),
                 _ContactRow(

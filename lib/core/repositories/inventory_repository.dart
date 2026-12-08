@@ -1983,6 +1983,14 @@ class InventoryRepository {
     double totalRemainingBefore = items.fold(
         0.0, (sum, m) => sum + (m['debtRemaining'] ?? 0.0).toDouble());
 
+    if (totalAmount <= 0) {
+      throw Exception('Payment amount must be greater than zero.');
+    }
+    if (totalAmount > totalRemainingBefore + 0.001) {
+      throw Exception(
+          'Payment exceeds outstanding debt. Maximum payable is ${totalRemainingBefore.toStringAsFixed(2)}.');
+    }
+
     await _local.runTransaction(() async {
       double paymentLeft = totalAmount;
       for (var m in items) {

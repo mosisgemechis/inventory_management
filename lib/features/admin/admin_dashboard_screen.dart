@@ -804,8 +804,27 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                             fontSize: 14),
                       ),
                       onTap: () async {
-                        await Provider.of<AuthService>(context, listen: false)
-                            .signOut();
+                        final confirmed = await showDialog<bool>(
+                          context: context,
+                          builder: (c) => AlertDialog(
+                            title: const Text('Log out?'),
+                            content: const Text(
+                                'Are you sure you want to log out of your account?'),
+                            actions: [
+                              TextButton(
+                                  onPressed: () => Navigator.pop(c, false),
+                                  child: const Text('Cancel')),
+                              ElevatedButton(
+                                onPressed: () => Navigator.pop(c, true),
+                                child: const Text('Log Out'),
+                              ),
+                            ],
+                          ),
+                        );
+                        if (confirmed == true && mounted) {
+                          await Provider.of<AuthService>(context, listen: false)
+                              .signOut();
+                        }
                       },
                     ),
                   ),
@@ -869,7 +888,25 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
       ),
       child: ElevatedButton.icon(
         onPressed: () async {
-          await Provider.of<AuthService>(context, listen: false).signOut();
+          final confirmed = await showDialog<bool>(
+            context: context,
+            builder: (c) => AlertDialog(
+              title: const Text('Log out?'),
+              content: const Text('Are you sure you want to log out of your account?'),
+              actions: [
+                TextButton(
+                    onPressed: () => Navigator.pop(c, false),
+                    child: const Text('Cancel')),
+                ElevatedButton(
+                  onPressed: () => Navigator.pop(c, true),
+                  child: const Text('Log Out'),
+                ),
+              ],
+            ),
+          );
+          if (confirmed == true && mounted) {
+            await Provider.of<AuthService>(context, listen: false).signOut();
+          }
         },
         icon: const Icon(Icons.logout_rounded,
             size: 18, color: Color(0xFFEF4444)),
@@ -1604,14 +1641,20 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                 final prof_total = (m['profit'] ?? 0).toDouble();
                 final originalQty = (m['quantity'] ?? 0.0).toDouble();
                 final refundedQty = (m['refundedQuantity'] ?? 0.0).toDouble();
+                final disposedQty = (m['disposedQuantity'] ?? m['disposed_quantity'] ?? 0.0).toDouble();
 
                 double effectiveRev = rev_total;
                 double effectiveProf = prof_total;
                 if (refundedQty > 0 && originalQty > 0) {
                   final unitPrice = rev_total / originalQty;
                   final unitProf = prof_total / originalQty;
+                  final unitCost = originalQty > 0
+                      ? (rev_total - prof_total) / originalQty
+                      : 0.0;
                   effectiveRev -= (unitPrice * refundedQty);
                   effectiveProf -= (unitProf * refundedQty);
+                  // Disposed refunds are a stock loss: the cost is not recovered.
+                  effectiveProf -= (unitCost * disposedQty);
                 }
 
                 rev += effectiveRev;
@@ -1836,7 +1879,22 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
             ts.year == date.year &&
             ts.month == date.month &&
             ts.day == date.day) {
-          dailyProf += (m['profit'] ?? 0).toDouble();
+          final rev_total = (m['totalPrice'] ?? 0).toDouble();
+          final prof_total = (m['profit'] ?? 0).toDouble();
+          final originalQty = (m['quantity'] ?? 0.0).toDouble();
+          final refundedQty = (m['refundedQuantity'] ?? 0.0).toDouble();
+          final disposedQty =
+              (m['disposedQuantity'] ?? m['disposed_quantity'] ?? 0.0).toDouble();
+          double effectiveProf = prof_total;
+          if (refundedQty > 0 && originalQty > 0) {
+            final unitProf = prof_total / originalQty;
+            final unitCost = originalQty > 0
+                ? (rev_total - prof_total) / originalQty
+                : 0.0;
+            effectiveProf -= (unitProf * refundedQty);
+            effectiveProf -= (unitCost * disposedQty);
+          }
+          dailyProf += effectiveProf;
         }
       }
       spots.add(FlSpot(i.toDouble(), dailyProf));
@@ -1917,7 +1975,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                   sideTitles: SideTitles(
                     showTitles: true,
                     reservedSize: 30,
-                    interval: _graphDays == 30 ? 5 : 1,
+                    interval: 1,
                     getTitlesWidget: (v, meta) {
                       final date = now.subtract(
                           Duration(days: (_graphDays - 1) - v.toInt()));
@@ -5688,6 +5746,9 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                       final originalQty = (m['quantity'] ?? 0.0).toDouble();
                       final refundedQty =
                           (m['refundedQuantity'] ?? 0.0).toDouble();
+                      final disposedQty =
+                          (m['disposedQuantity'] ?? m['disposed_quantity'] ?? 0.0)
+                              .toDouble();
 
                       double effectiveRev = rev_total;
                       double effectiveProf = prof_total;
@@ -5695,8 +5756,12 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                       if (refundedQty > 0 && originalQty > 0) {
                         final unitPrice = rev_total / originalQty;
                         final unitProf = prof_total / originalQty;
+                        final unitCost = originalQty > 0
+                            ? (rev_total - prof_total) / originalQty
+                            : 0.0;
                         effectiveRev -= (unitPrice * refundedQty);
                         effectiveProf -= (unitProf * refundedQty);
+                        effectiveProf -= (unitCost * disposedQty);
                       }
 
                       totalRev += effectiveRev;
@@ -5776,6 +5841,54 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                       ],
                     );
                   });
+                }),
+                // Disposed products (stock loss) summary in Reports tab
+                Builder(builder: (context) {
+                  double dispUnits = 0;
+                  double dispLoss = 0;
+                  for (var doc in (snap.data ?? [])) {
+                    final m = doc;
+                    final bId = m['branchId']?.toString() ?? 'main';
+                    if (_selectedBranchId != 'all' && bId != _selectedBranchId)
+                      continue;
+                    final ts = parseDT(m['timestamp']);
+                    if (ts == null ||
+                        ts.isBefore(_startDate.subtract(const Duration(seconds: 1))) ||
+                        ts.isAfter(_endDate.add(const Duration(days: 1)))) continue;
+                    final disposedQty =
+                        (m['disposedQuantity'] ?? m['disposed_quantity'] ?? 0.0)
+                            .toDouble();
+                    if (disposedQty <= 0) continue;
+                    final rev_total = (m['totalPrice'] ?? 0).toDouble();
+                    final prof_total = (m['profit'] ?? 0).toDouble();
+                    final originalQty =
+                        (m['quantity'] ?? 0.0).toDouble();
+                    final unitCost = originalQty > 0
+                        ? (rev_total - prof_total) / originalQty
+                        : 0.0;
+                    dispUnits += disposedQty;
+                    dispLoss += unitCost * disposedQty;
+                  }
+                  if (dispUnits <= 0) return const SizedBox.shrink();
+                  return Padding(
+                    padding: const EdgeInsets.only(bottom: 24),
+                    child: Container(
+                      padding: const EdgeInsets.all(16),
+                      decoration: cardDecor,
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          const Text('Disposed Products (Stock Loss)',
+                              style: TextStyle(
+                                  fontWeight: FontWeight.bold, fontSize: 14)),
+                          const SizedBox(height: 8),
+                          Text(
+                              'Units disposed: ${dispUnits.toStringAsFixed(0)}  •  Loss: ${_currencyFormat.format(dispLoss)}',
+                              style: const TextStyle(fontSize: 13)),
+                        ],
+                      ),
+                    ),
+                  );
                 }),
                 if (!canViewAdvancedReports) ...[
                   _buildBasicReportsUpsell(context),
@@ -7080,12 +7193,6 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                   trailing: const Icon(Icons.chevron_right_rounded,
                       color: AppColors.danger),
                   onTap: () async {
-                    if (GuideController.instance.autoGuidanceEnabled) {
-                      await GuideController.instance.explainAction(
-                                  'tour.settings.deleteShop',
-                      );
-                      return;
-                    }
                     final shopAuth =
                         Provider.of<AuthService>(context, listen: false);
                     var googleVerified = false;
@@ -7259,12 +7366,6 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                 trailing: const Icon(Icons.chevron_right_rounded,
                     color: AppColors.danger),
                 onTap: () async {
-                  if (GuideController.instance.autoGuidanceEnabled) {
-                    await GuideController.instance.explainAction(
-                                  'tour.settings.deleteAccount',
-                    );
-                    return;
-                  }
                   final auth = Provider.of<AuthService>(context, listen: false);
                   // Account deletion is verified on the server, so a failed
                   // methods probe (offline, slow API) must not disable the
