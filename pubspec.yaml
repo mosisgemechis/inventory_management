@@ -1,6 +1,6 @@
 name: inventory_manager
 description: A full-featured inventory Management System for all shops.
-version: 1.1.4+6
+version: 1.1.4+7
 
 environment:
   sdk: ">=3.0.0 <4.0.0"
@@ -70,24 +70,24 @@ dependency_overrides:
 flutter_launcher_icons:
   android: true
   ios: true
-  image_path: "assets/logo.png"
+  image_path: "assets/icon_windows.png"
   min_sdk_android: 23
   adaptive_icon_background: "#FFFFFF"
-  adaptive_icon_foreground: "assets/logo.png"
+  adaptive_icon_foreground: "assets/icon_android_fg.png"
   adaptive_icon_foreground_inset: 0
   windows:
     generate: true
-    image_path: "assets/logo.png"
+    image_path: "assets/icon_windows.png"
     icon_size: 256
   linux:
     generate: true
-    image_path: "assets/logo.png"
+    image_path: "assets/icon_windows.png"
   macos:
     generate: true
-    image_path: "assets/logo.png"
+    image_path: "assets/icon_windows.png"
   web:
     generate: true
-    image_path: "assets/logo.png"
+    image_path: "assets/icon_windows.png"
     background_color: "#FFFFFF"
     theme_color: "#1B8A5A"
 
